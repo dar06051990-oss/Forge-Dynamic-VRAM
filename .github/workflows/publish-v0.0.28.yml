@@ -1,0 +1,73 @@
+name: Import verified v0.0.28 and publish pre-release
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Forge-Dynamic-VRAM-v0.0.28.zip"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: fdv-initial-release
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate archive and import unchanged sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="Forge-Dynamic-VRAM-v0.0.28.zip"
+          echo "e704fc7939f4a22174ec687601a38269ca14e7e375e7c77a6967891642ee6f6b  $archive" | sha256sum --check
+          cp "$archive" "$RUNNER_TEMP/$archive"
+          python - <<'PY'
+          import ast
+          import pathlib
+          import stat
+          import zipfile
+          root = pathlib.Path.cwd()
+          with zipfile.ZipFile("Forge-Dynamic-VRAM-v0.0.28.zip") as z:
+              if z.testzip() is not None:
+                  raise RuntimeError("Bad ZIP CRC")
+              payload = {}
+              for info in z.infolist():
+                  if info.is_dir():
+                      continue
+                  path = pathlib.PurePosixPath(info.filename)
+                  if path.is_absolute() or path.parts[0] != "Forge-Dynamic-VRAM" or ".." in path.parts or stat.S_ISLNK(info.external_attr >> 16):
+                      raise RuntimeError("Unsafe ZIP entry")
+                  rel = pathlib.Path(*path.parts[1:])
+                  if rel in payload or (root / rel).exists():
+                      raise RuntimeError(f"File collision: {rel}")
+                  data = z.read(info)
+                  if rel.suffix == ".py":
+                      ast.parse(data, filename=str(rel))
+                  payload[rel] = data
+              if not {pathlib.Path("runtime.py"), pathlib.Path("LICENSE"), pathlib.Path("Install.bat"), pathlib.Path("BENCHMARK_RU.txt")} <= payload.keys():
+                  raise RuntimeError("Incomplete source")
+              for rel, data in payload.items():
+                  dest = root / rel
+                  dest.parent.mkdir(parents=True, exist_ok=True)
+                  dest.write_bytes(data)
+              print(f"Imported {len(payload)} original files")
+          PY
+          rm "$archive"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import verified Forge Dynamic VRAM v0.0.28 sources"
+          git push origin HEAD:main
+      - name: Publish experimental pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.0.28 >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 0
+          fi
+          archive="Forge-Dynamic-VRAM-v0.0.28.zip"
+          printf '%s  %s\n' e704fc7939f4a22174ec687601a38269ca14e7e375e7c77a6967891642ee6f6b "$archive" > "$RUNNER_TEMP/SHA256SUMS.txt"
+          gh release create v0.0.28 "$RUNNER_TEMP/$archive" "$RUNNER_TEMP/SHA256SUMS.txt" --target "$(git rev-parse HEAD)" --title "Forge Dynamic VRAM v0.0.28 EXCLUSIVE (Experimental)" --notes-file RELEASE_NOTES.md --prerelease --latest=false
