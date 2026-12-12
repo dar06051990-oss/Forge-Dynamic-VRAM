@@ -23,6 +23,7 @@ from backend import memory_management as mm, operations as ops
 from backend.patcher.base import ModelPatcher
 from backend.quant_ops import QuantizedTensor
 from _forge_aimdo_quantized import components, normalize, rebuild, eligible_layer
+from _forge_aimdo_bnb_nf4 import is_bnb, bnb_components, rebuild_state, install_forward as install_bnb_forward
 
 LOG = logging.getLogger('Forge Dynamic VRAM')
 DTYPES = (torch.float16, torch.bfloat16, torch.float32)
@@ -382,6 +383,25 @@ def plan(patcher):
             params.pop('weight',None)
         if getattr(layer,'weight_function',[]) or getattr(layer,'bias_function',[]):
             return None, 'weight wrappers present'
+        if is_bnb(layer,ops):
+            if not set(params)<= {'weight','bias'} or 'weight' not in params:
+                return None,f'{prefix}: unsupported NF4 parameters'
+            names={(prefix+'.' if prefix else '')+n for n in params}
+            if requested.intersection(names):
+                return None,f'{prefix}: NF4 LoRA not supported in this first test'
+            try:
+                parts=bnb_components(params['weight'])
+                if 'bias' in params:
+                    b=params['bias']
+                    if type(b) is not torch.nn.Parameter or b.device.type!='cpu' or b.dtype not in DTYPES or not b.is_contiguous():
+                        raise ValueError('unsupported NF4 bias')
+                    parts['bias']=b
+            except (ValueError,TypeError,AttributeError) as exc:
+                return None,f'{prefix}: {exc}'
+            layers.append((layer,tuple(params)))
+            staged+=layout(parts.items())[1]
+            fixed+=sum(b.numel()*b.element_size() for b in layer.buffers(recurse=False))
+            continue
         quant=isinstance(params.get('weight'),QuantizedTensor)
         eligible = eligible_layer(layer,MANAGED_CLASSES) and set(params) <= {'weight','bias','input_scale'} and 'weight' in params
         if quant:
@@ -571,9 +591,10 @@ class State:
         if self.vbar is not None:
             self.vbar.prioritize()
         for layer, names in layers:
-            quant=isinstance(layer.weight,QuantizedTensor)
+            bnb=is_bnb(layer,ops)
+            quant=bnb or isinstance(layer.weight,QuantizedTensor)
             if quant:
-                source=components(layer.weight)
+                source=bnb_components(layer.weight) if bnb else components(layer.weight)
                 if 'bias' in names:source['bias']=layer.bias
                 source={n:normalize(t) for n,t in source.items()}
                 if layer in dense_sizes:
@@ -598,7 +619,8 @@ class State:
             entries = {"alloc":self.vbar.alloc(alloc_size), "geometry":geometry, "source_size":size,
                        "signature":None, "versions":{}, "views":{}, "quant":quant, "source":source, "names":names, "patches":patches,
                        "path":prefix, "online":online, "offline":offline,
-                       "original":layer.weight if quant else None, "original_bias":getattr(layer,"bias",None) if quant else None}
+                       "original":layer.weight if quant else None, "original_bias":getattr(layer,"bias",None) if quant else None,
+                       "bnb":bnb, "bnb_state":layer.weight.quant_state if bnb else None}
             self.layers[layer] = (layer.parameters_manual_cast, entries)
             if layer in dense_sizes:
                 entries['dense_size']=dense_sizes[layer]
@@ -646,6 +668,8 @@ def release(root):
             else:
                 layer.forge_force_cast_weights=entries['force_cast_before']
         restore = entries.get("restore_embedding")
+        if restore is not None:restore()
+        restore = entries.get("restore_bnb")
         if restore is not None:restore()
         layer.parameters_manual_cast = old
         entries.clear()
@@ -703,6 +727,8 @@ def prepare(patcher, spec):
                         layer.forge_force_cast_weights=True
                     layer.parameters_manual_cast = True
                     LAYERS[layer] = state
+                    if entry.get('bnb'):
+                        entry['restore_bnb']=install_bnb_forward(layer,ops)
                     if isinstance(layer,torch.nn.Embedding):
                         dense_forward=None
                         if entry['quant'] and (entry['patches'] or entry['online']):
@@ -758,6 +784,8 @@ def group_sources(entry,layer):
     if entry.get("quant"):
         if layer.weight is not entry['original'] or getattr(layer,'bias',None) is not entry['original_bias']:
             raise RuntimeError('AIMDO packed weight was replaced outside its patcher; reload model')
+        if entry.get('bnb') and layer.weight.quant_state is not entry['bnb_state']:
+            raise RuntimeError('AIMDO NF4 quantization metadata was replaced; reload model')
         return entry["source"]
     sources = {}
     for name, (_, size, stored_dtype, shape) in entry["geometry"].items():
@@ -1151,7 +1179,7 @@ def install(device, clip_class=None):
         entry = state.layers[layer][1]
         stream=torch.cuda.current_stream(DEVICE.index)
         unit=entry.get('block_unit')
-        if unit is not None and unit.owner_stream is not None and not entry.get('online'):
+        if unit is not None and unit.owner_stream is not None and not entry.get('online') and not entry.get('bnb'):
             if unit.owner_stream!=stream:
                 # Return the span to its originating stream before switching ownership.
                 unit.cancel()
@@ -1176,7 +1204,12 @@ def install(device, clip_class=None):
         try:
             logical=getattr(layer,'_forge_aimdo_logical_dtype',{})
             raw_dtypes=tuple(None if name in logical else dt for name,dt in zip(('weight','bias'),dtypes))
-            if entry.get('quant'):
+            if entry.get('bnb'):
+                parts=fetch_components(state,layer,pinned,ring)
+                w=(parts['weight'],rebuild_state(entry['bnb_state'],parts))
+                b=parts.get('bias')
+                if b is not None and dtypes[1] is not None and b.dtype!=dtypes[1]:b=b.to(dtypes[1])
+            elif entry.get('quant'):
                 packed_dtype=(None,dtypes[1]) if "weight" in entry["patches"] or 'weight' in entry['online'] else dtypes
                 w,b=fetch_packed(state,layer,packed_dtype,pinned,ring)
                 for name,patch in entry.get('patches',{}).items():
@@ -1523,4 +1556,4 @@ def install(device, clip_class=None):
     mm.unpin_memory=lambda tensor:None
     mm.use_more_memory=lambda *a,**k:None
     INSTALLED=True
-    print('[Forge Dynamic VRAM] v0.0.28 EXCLUSIVE (shared RAM cleanup headroom): Forge weight budget / reserve / swap OFF; AIMDO manages supported model patchers')
+    print('[Forge Dynamic VRAM] v0.0.29-test1 EXCLUSIVE (NF4 experiment): Forge weight budget / reserve / swap OFF; AIMDO manages supported model patchers')

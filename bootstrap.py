@@ -81,7 +81,7 @@ def after_torch():
     pending = importlib.util.module_from_spec(pending_spec)
     sys.modules[pending_spec.name] = pending
     pending_spec.loader.exec_module(pending)
-    for name in ('grouped','weights','quantized','filebacking','native_storage','dynamic_pins','lowvram_patch','combined','transfer','sampling'):
+    for name in ('grouped','weights','quantized','bnb_nf4','filebacking','native_storage','dynamic_pins','lowvram_patch','combined','transfer','sampling'):
         helper = importlib.util.spec_from_file_location('_forge_aimdo_'+name, ROOT/(name+'.py'))
         module = importlib.util.module_from_spec(helper)
         sys.modules[helper.name] = module

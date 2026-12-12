@@ -82,7 +82,7 @@ class ProjectionGroup:
 
     def eligible(self):
         for layer,entry in zip(self.layers,self.entries):
-            if (not entry['quant'] or entry['patches'] or layer.bias is not None
+            if (entry.get('bnb') or not entry['quant'] or entry['patches'] or layer.bias is not None
                     or layer.weight is not entry['original'] or layer.weight_function or layer.bias_function
                     or layer._forward_pre_hooks or layer._forward_hooks
                     or getattr(layer,'_full_precision_mm',False) or getattr(layer,'forge_force_cast_weights',False)
