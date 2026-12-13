@@ -42,7 +42,7 @@ class InstallTests(unittest.TestCase):
         report=self.ext/'benchmark-results'/'report.json'
         report.parent.mkdir()
         report.write_text('{}')
-        with patch.object(m.importlib.metadata,'version',return_value='0.6.0'),patch.object(m.subprocess,'run') as run:
+        with patch.object(m,'version',side_effect=lambda name: '0.6.0' if name=='comfy-aimdo' else '1.0'),patch.object(m.subprocess,'run') as run:
             m.install(quiet=True)
             out=io.StringIO()
             with contextlib.redirect_stdout(out):
@@ -57,9 +57,42 @@ class InstallTests(unittest.TestCase):
 
     def test_failed_install_keeps_original(self):
         from types import SimpleNamespace
-        with patch.object(m.importlib.metadata,'version',return_value='old'),patch.object(m.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr='failure')):
+        with patch.object(m,'version',return_value='old'),patch.object(m.subprocess,'run',return_value=SimpleNamespace(returncode=1,stdout='',stderr='failure')):
             with self.assertRaisesRegex(RuntimeError,'failure'):
                 m.install(quiet=True)
+        self.assertEqual(self.file.read_text(),self.original)
+
+    def test_missing_dependencies_installed_only_once(self):
+        from types import SimpleNamespace
+        installed={'torch':'2.15.0+cu134','comfy-kitchen':'0.2.43','safetensors':'0.8.0'}
+        calls=[]
+        def run(cmd,**kwargs):
+            calls.append(cmd)
+            installed.update({'comfy-aimdo':'0.6.0','psutil':'7.2.2'})
+            return SimpleNamespace(returncode=0,stdout='',stderr='')
+        with patch.object(m,'version',side_effect=installed.get),patch.object(m.shutil,'which',return_value=None),patch.object(m.subprocess,'run',side_effect=run):
+            m.install(quiet=True)
+            m.install(quiet=True)
+        self.assertEqual(len(calls),1)
+        self.assertIn('--no-deps',calls[0])
+        self.assertEqual(calls[0][-2:],['comfy-aimdo==0.6.0','psutil'])
+        self.assertEqual(installed['torch'],'2.15.0+cu134')
+        self.assertEqual(installed['comfy-kitchen'],'0.2.43')
+
+    def test_uv_failure_falls_back_to_pip(self):
+        from types import SimpleNamespace
+        failed=SimpleNamespace(returncode=1,stdout='',stderr='uv failed')
+        ok=SimpleNamespace(returncode=0,stdout='',stderr='')
+        with patch.object(m.shutil,'which',return_value='uv'),patch.object(m.subprocess,'run',side_effect=[failed,ok]) as run:
+            m.install_packages(['comfy-aimdo==0.6.0'],True)
+        self.assertEqual(run.call_count,2)
+        self.assertEqual(run.call_args_list[1].args[0][:3],[m.sys.executable,'-m','pip'])
+
+    def test_missing_forge_stack_not_replaced(self):
+        with patch.object(m,'version',side_effect=lambda name: None if name=='torch' else '1.0'),patch.object(m.subprocess,'run') as run:
+            with self.assertRaisesRegex(RuntimeError,'Forge prerequisites missing'):
+                m.install(quiet=True)
+        run.assert_not_called()
         self.assertEqual(self.file.read_text(),self.original)
 
 if __name__=='__main__':unittest.main()

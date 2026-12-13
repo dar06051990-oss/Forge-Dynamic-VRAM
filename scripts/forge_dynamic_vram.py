@@ -3,7 +3,6 @@ import sys
 from modules import shared, script_callbacks
 
 OPTION='forge_aimdo_experimental'
-FAST_OPTION='forge_aimdo_fast_switch'
 
 
 def bootstrap():
@@ -15,13 +14,10 @@ def active():
 
 
 def settings():
-    status=getattr(bootstrap(),'status','Not installed — restart Forge without --skip-install, or run Install.bat')
+    status=getattr(bootstrap(),'status','Not installed — start Forge with standard dependency installation enabled')
     info=shared.OptionInfo(False,'Dynamic VRAM (AIMDO)',section=('forge_aimdo','Forge Dynamic VRAM'),category_id='system')
     fast=bool(getattr(bootstrap(),'fast_ready',False))
     info.info('Current process: '+status+'. '+('Applies at next normal Generate; no restart.' if fast else 'Apply settings and fully restart Forge.'))
-    mode=shared.OptionInfo(False,'Fast manager switching (test)',section=('forge_aimdo','Forge Dynamic VRAM'),category_id='system')
-    mode.info('Enable once and fully restart. Thereafter use Dynamic VRAM (AIMDO) to switch at the next normal Generate. Native GPU Weights per Preset extension is suppressed in both modes for this session.')
-    shared.opts.add_option(FAST_OPTION,mode)
     shared.opts.add_option(OPTION,info)
     if active() and not fast:
         native=shared.opts.data_labels.get('setting_allocated_vram')

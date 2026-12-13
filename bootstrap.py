@@ -13,7 +13,6 @@ active = False
 requested = False
 status = 'OFF — Forge native memory manager'
 control = None
-FAST_OPTION = 'forge_aimdo_fast_switch'
 fast_requested = False
 fast_ready = False
 hot = None
@@ -27,9 +26,8 @@ def before_torch():
     except (OSError, ValueError):
         settings = {}
     requested = settings.get(OPTION, False) is True
-    fast_requested = settings.get(FAST_OPTION, False) is True
-    if not requested and not fast_requested:
-        return
+    # Automatic fast switching, independent of the obsolete test option.
+    fast_requested = True
     if ROOT.name not in launch_utils.list_extensions(launch_utils.args.ui_settings_file):
         status = 'OFF — extension disabled in Forge'
         fast_requested = False
@@ -135,7 +133,7 @@ def after_torch():
         fast_ready = True
         suppress_gpu_weights_extension()
         status = 'Fast switching ready — requested mode applies at the next normal generation'
-        print('[Forge Dynamic VRAM] v0.0.29-fast-test1: '+status)
+        print('[Forge Dynamic VRAM] v0.0.29-rc2: '+status)
         return
     from backend.text_processing._comfy import SDClipModel
     runtime.install(device, clip_class=SDClipModel)
@@ -143,7 +141,7 @@ def after_torch():
     active = True
     suppress_gpu_weights_extension()
     status = 'ENABLED — AIMDO (exclusive for supported weights)'
-    print('[Forge Dynamic VRAM] v0.0.29-fast-test1: AIMDO enabled')
+    print('[Forge Dynamic VRAM] v0.0.29-rc2: AIMDO enabled')
 
 
 def suppress_gpu_weights_extension():

@@ -8,6 +8,12 @@ import subprocess
 import importlib.metadata
 import tempfile
 
+# Forge itself manages torch, comfy-kitchen and safetensors. Only install
+# our own dependency and repair missing ordinary runtime dependencies.
+AIMDO_VERSION='0.6.0'
+REQUIRED_FORGE_PACKAGES=('torch','comfy-kitchen','safetensors')
+
+
 EXT=Path(__file__).resolve().parent
 FORGE=EXT.parent.parent
 FILE=FORGE/'modules_forge'/'initialization.py'
@@ -87,29 +93,66 @@ def check_location():
         raise RuntimeError('Extract Forge-Dynamic-VRAM directly into Forge/extensions first')
 
 
+def version(name):
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def dependency_plan():
+    # Torch/CK/safetensors are Forge's own pinned stack. The standard Forge
+    # launcher installs them before running extension installers. Never
+    # choose a replacement CUDA build or CK ABI on behalf of Forge.
+    missing=[name for name in REQUIRED_FORGE_PACKAGES if version(name) is None]
+    if missing:
+        raise RuntimeError('Forge prerequisites missing: '+', '.join(missing)+
+                           '. Start Forge with its normal dependency installation enabled.')
+    packages=[]
+    if version('comfy-aimdo')!=AIMDO_VERSION:
+        packages.append('comfy-aimdo=='+AIMDO_VERSION)
+    if version('psutil') is None:
+        packages.append('psutil')
+    return packages
+
+
+def install_packages(packages,quiet):
+    if not packages:
+        return
+    commands=[]
+    if shutil.which('uv'):
+        commands.append(['uv','pip','install','--python',sys.executable,'--no-deps',*packages])
+    commands.append([sys.executable,'-m','pip','install','--no-deps',*packages])
+    failures=[]
+    for cmd in commands:
+        try:
+            result=subprocess.run(cmd,capture_output=True,text=True,errors='replace')
+        except OSError as exc:
+            failures.append(str(exc))
+            continue
+        if result.returncode==0:
+            return
+        failures.append(result.stdout+'\n'+result.stderr)
+    raise RuntimeError('Dependency installation failed:\n'+'\n'.join(failures))
+
+
 def install(quiet=False):
     check_location()
     old=FILE.read_text(encoding='utf-8-sig')
     new=add_hooks(old) # Verify before installing package or modifying source.
-    try: installed=importlib.metadata.version('comfy-aimdo')
-    except importlib.metadata.PackageNotFoundError:installed=None
-    changed=installed!='0.6.0' or new!=old
-    if installed!='0.6.0':
-        # No torch or CUDA dependency replacements.
-        cmd=['uv','pip','install','--python',sys.executable,'--no-deps','comfy-aimdo==0.6.0'] if shutil.which('uv') else [sys.executable,'-m','pip','install','--no-deps','comfy-aimdo==0.6.0']
-        if quiet:
-            result=subprocess.run(cmd,capture_output=True,text=True,errors='replace')
-            if result.returncode:
-                raise RuntimeError('comfy-aimdo installation failed:\n'+result.stdout+'\n'+result.stderr)
-        else:
-            subprocess.run(cmd,check=True)
+    packages=dependency_plan()
+    changed=bool(packages) or new!=old
+    install_packages(packages,quiet)
+    # Check metadata again before enabling the early bootstrap.
+    if dependency_plan():
+        raise RuntimeError('Dependencies still missing after installation')
     if new!=old:
         backup=FILE.with_name(FILE.name+'.before-forge-aimdo.bak')
         if not backup.exists():shutil.copy2(FILE,backup)
         atomic_write(FILE,new)
     archive_test_tools()
     if not quiet or changed:
-        print('[Forge Dynamic VRAM] Installed. Enable in Settings > Forge Dynamic VRAM and fully restart Forge.')
+        print('[Forge Dynamic VRAM] Installed. Restart Forge if it is already running.')
 
 
 def main():
