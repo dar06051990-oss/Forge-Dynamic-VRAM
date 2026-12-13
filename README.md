@@ -1,6 +1,6 @@
 # Forge Dynamic VRAM
 
-v0.0.29-rc1 — release candidate for Forge Neo.
+v0.0.29-fast-test1 — experimental hot-switch build for Forge Neo.
 
 AIMDO-based dynamic memory management for supported Forge ModelPatcher weights. This is an independent community project, not an official Forge or ComfyUI component. Forge retains its CUDA computations and attention backends.
 
@@ -10,7 +10,7 @@ AIMDO-based dynamic memory management for supported Forge ModelPatcher weights. 
 2. Install via Extensions > Install from URL, or extract the ZIP into Forge/extensions/Forge-Dynamic-VRAM (one directory level).
 3. Start Forge normally. The standard extension installer installs the required AIMDO version and guarded initialization hooks automatically. It does not replace PyTorch or CUDA dependencies.
 4. In Settings > Forge Dynamic VRAM, enable Dynamic VRAM (AIMDO), apply settings and fully restart Forge. Existing enabled settings are preserved.
-5. The console displays `[Forge Dynamic VRAM] v0.0.29-rc1: AIMDO enabled`.
+5. The console displays `[Forge Dynamic VRAM] v0.0.29-fast-test1: AIMDO enabled`.
 
 If automatic installation is skipped (e.g. --skip-install), run Install.bat manually with Forge closed. The manual installer also remains available for repair. Disable via Settings or Disable.bat and fully restart. To uninstall, close Forge, run Uninstall.bat and remove the extension directory before restarting. No model files or dependencies are removed by these scripts.
 
@@ -36,3 +36,9 @@ Only supported operators and patchers are managed; unsupported cases fail rather
 ## License
 
 GNU GPL-3.0; see LICENSE. Third-party components retain their licenses.
+
+## Experimental fast switching
+
+Enable **Fast manager switching (test)** in Settings > Forge Dynamic VRAM and fully restart once. Add `forge_aimdo_experimental` to Forge's Quicksettings list if desired. Change **Dynamic VRAM (AIMDO)** and click normal Generate: the requested manager is applied before model loading. There is no process restart between supported switches. The checkpoint, VAE and encoders are reloaded. Do not change managers during generation or while other extensions independently use the GPU. Hires quick-upscale requires a normal Generate after switching.
+
+AIMDO native library/device context remains initialized for the process; native mode restores Forge's weight-loading hooks, not an entirely uninitialized AIMDO library. Startup memory flags must be at native defaults (except mmap_torch_files). GPU Weights per Preset is suppressed throughout the fast-mode session; Forge's built-in GPU Weights is usable in native mode. A retained model, changed third-party hook or incomplete drain refuses switching; a failed handoff blocks generation until restart. This is a separate test branch, not yet GPU-validated. Turn off Fast manager switching and restart to return to the original startup-only mode.

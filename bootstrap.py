@@ -13,40 +13,64 @@ active = False
 requested = False
 status = 'OFF — Forge native memory manager'
 control = None
+FAST_OPTION = 'forge_aimdo_fast_switch'
+fast_requested = False
+fast_ready = False
+hot = None
 
 
 def before_torch():
-    global control, requested, status
+    global control, requested, status, fast_requested
     from modules import launch_utils
     try:
         settings = json.loads(Path(launch_utils.args.ui_settings_file).read_text(encoding='utf-8-sig'))
     except (OSError, ValueError):
         settings = {}
     requested = settings.get(OPTION, False) is True
-    if not requested:
+    fast_requested = settings.get(FAST_OPTION, False) is True
+    if not requested and not fast_requested:
         return
     if ROOT.name not in launch_utils.list_extensions(launch_utils.args.ui_settings_file):
         status = 'OFF — extension disabled in Forge'
+        fast_requested = False
         return
-    if 'torch' in sys.modules:
-        raise RuntimeError('AIMDO requested but torch already imported. Disable AIMDO and restart.')
-    if os.name == 'nt' and sys.getwindowsversion().build < 22000:
-        raise RuntimeError('AIMDO requires Windows 11 or supported Linux. Disable and restart.')
+    if 'torch' in sys.modules or (os.name == 'nt' and sys.getwindowsversion().build < 22000):
+        if requested:
+            raise RuntimeError('AIMDO needs early initialization on a supported OS. Disable AIMDO and restart.')
+        fast_requested = False
+        status = 'OFF — fast switching unavailable (early initialization / OS)'
+        print('[Forge Dynamic VRAM] '+status)
+        return
     from backend.args import args
     # Keep CUDA malloc async. Expandable segments was already handled by Forge
     # before this hook, so refuse that allocator rather than mixing it in.
     conflict = [x for x in ('cpu','expandable_segments') if getattr(args,x,False)]
     if conflict:
-        raise RuntimeError('AIMDO incompatible arguments: '+', '.join(conflict)+'. Disable AIMDO or remove these arguments and restart.')
-    ignored=[]
-    for key,value in {'gpu_only':False,'highvram':False,'lowvram':False,'novram':False,
+        if requested:
+            raise RuntimeError('AIMDO incompatible arguments: '+', '.join(conflict)+'. Disable AIMDO or remove these arguments and restart.')
+        fast_requested = False
+        status = 'OFF — fast switching incompatible with '+', '.join(conflict)
+        print('[Forge Dynamic VRAM] '+status)
+        return
+    overrides = {'gpu_only':False,'highvram':False,'lowvram':False,'novram':False,
                       'disable_smart_memory':False,'reserve_vram':None,'cuda_stream':None,
                       'pin_shared_memory':False,'pynvml':False,'disable_mmap':False,
                       'mmap_torch_files':True,'cpu_text_enc':False,'cpu_vae':False,
-                      'text_enc_device':None,'vae_device':None}.items():
-        if hasattr(args,key) and getattr(args,key)!=value:
-            setattr(args,key,value)
-            ignored.append(key)
+                      'text_enc_device':None,'vae_device':None}
+    # Fast mode must start Forge with its genuine native import-time defaults.
+    # Refuse non-default startup memory options rather than attempting to
+    # reconstruct already-derived globals. mmap_torch_files is reversible.
+    conflicts = [key for key,value in overrides.items()
+                 if key != 'mmap_torch_files' and hasattr(args,key) and getattr(args,key)!=value]
+    if fast_requested and conflicts:
+        print('[Forge Dynamic VRAM] Fast switching unavailable with: '+', '.join(conflicts))
+        fast_requested = False
+        if not requested:
+            return
+    if not fast_requested:
+        for key,value in overrides.items():
+            if hasattr(args,key):
+                setattr(args,key,value)
     try:
         import comfy_aimdo.control as c
         if not c.init(simple_vram_headroom=1024**3, nvml_pressure=True):
@@ -54,19 +78,25 @@ def before_torch():
         control = c
         status = 'AIMDO library initialized; awaiting device initialization'
     except Exception as exc:
-        raise RuntimeError(f'AIMDO unavailable: {exc}. Disable AIMDO and fully restart Forge.') from exc
+        if requested:
+            raise RuntimeError(f'AIMDO unavailable: {exc}. Disable AIMDO and fully restart Forge.') from exc
+        fast_requested = False
+        status = 'OFF — fast switching unavailable'
+        print('[Forge Dynamic VRAM] Fast switching unavailable: '+str(exc))
 
 
 def after_torch():
-    global active, status
+    global active, status, fast_ready, hot
     if control is None:
         return
     import torch
     from backend import memory_management as mm
-    if not mm.is_nvidia() or not torch.cuda.is_available() or torch.version.hip:
-        raise RuntimeError('[Forge Dynamic VRAM] Unsupported GPU. Turn off forge_aimdo_experimental in config.json, then restart Forge.')
-    if tuple(mm.torch_version_numeric or (0,0)) < (2,8):
-        raise RuntimeError('[Forge Dynamic VRAM] Requires torch >= 2.8. Disable the experiment and restart.')
+    if not mm.is_nvidia() or not torch.cuda.is_available() or torch.version.hip or tuple(mm.torch_version_numeric or (0,0)) < (2,8):
+        if requested:
+            raise RuntimeError('[Forge Dynamic VRAM] Requires supported NVIDIA CUDA GPU and torch >= 2.8. Disable and restart.')
+        status = 'OFF — fast switching unsupported on this GPU/PyTorch'
+        print('[Forge Dynamic VRAM] '+status)
+        return
     device = mm.get_torch_device()
     if device.type != 'cuda':
         raise RuntimeError('[Forge Dynamic VRAM] Expected CUDA device. Disable the experiment and restart.')
@@ -74,7 +104,11 @@ def after_torch():
     if hasattr(control, 'set_log_warning'):
         control.set_log_warning()
     if not control.init_devices([(index, 0)]):
-        raise RuntimeError('[Forge Dynamic VRAM] Native device initialization failed. Disable the experiment and fully restart Forge.')
+        if requested:
+            raise RuntimeError('[Forge Dynamic VRAM] Native device initialization failed. Disable the experiment and fully restart Forge.')
+        status = 'OFF — fast switching device initialization failed'
+        print('[Forge Dynamic VRAM] '+status)
+        return
     pending_spec = importlib.util.spec_from_file_location('_forge_aimdo_pending', ROOT/'pending.py')
     pending = importlib.util.module_from_spec(pending_spec)
     sys.modules[pending_spec.name] = pending
@@ -92,13 +126,24 @@ def after_torch():
     runtime.probe(device)
     runtime.packed_probe(device)
     runtime.fp8_probe(device)
+    if fast_requested:
+        spec = importlib.util.spec_from_file_location('_forge_aimdo_hot_switch', ROOT/'hot_switch.py')
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        hot = module.HotSwitch(runtime, device)
+        fast_ready = True
+        suppress_gpu_weights_extension()
+        status = 'Fast switching ready — requested mode applies at the next normal generation'
+        print('[Forge Dynamic VRAM] v0.0.29-fast-test1: '+status)
+        return
     from backend.text_processing._comfy import SDClipModel
     runtime.install(device, clip_class=SDClipModel)
     runtime.install_file_backing()
     active = True
     suppress_gpu_weights_extension()
     status = 'ENABLED — AIMDO (exclusive for supported weights)'
-    print('[Forge Dynamic VRAM] v0.0.29-rc1: AIMDO enabled')
+    print('[Forge Dynamic VRAM] v0.0.29-fast-test1: AIMDO enabled')
 
 
 def suppress_gpu_weights_extension():
