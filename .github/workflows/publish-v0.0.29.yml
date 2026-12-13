@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          git -C "$GITHUB_WORKSPACE" archive --format=zip --prefix=Forge-Dynamic-VRAM/ -o Forge-Dynamic-VRAM-v0.0.29.zip "$GITHUB_SHA"
+          git -C "$GITHUB_WORKSPACE" archive --format=zip --prefix=Forge-Dynamic-VRAM/ -o "$RUNNER_TEMP/Forge-Dynamic-VRAM-v0.0.29.zip" "$GITHUB_SHA"
           python -m zipfile -t Forge-Dynamic-VRAM-v0.0.29.zip
           sha256sum Forge-Dynamic-VRAM-v0.0.29.zip > SHA256SUMS.txt
       - name: Publish regular release
