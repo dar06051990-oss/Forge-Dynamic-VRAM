@@ -119,7 +119,6 @@ def loader(original):
             if key in header and attach(t,owner,header[key]):
                 count+=1;total+=header[key][1]
         owner.check()
-        print(f'[Forge Dynamic VRAM] ModelMMAP file provenance: {os.path.basename(os.fspath(ckpt))}; {count} tensors, {total/MIB:.1f} MiB')
         return result
     return load
 

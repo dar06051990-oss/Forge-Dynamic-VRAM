@@ -6,6 +6,7 @@ import shutil
 import os
 import subprocess
 import importlib.metadata
+import tempfile
 
 EXT=Path(__file__).resolve().parent
 FORGE=EXT.parent.parent
@@ -20,9 +21,12 @@ A2='    startup_timer.record("decompress tokenizers")'
 
 def add_hooks(text):
     if B1 in text or B2 in text:
-        if all(text.count(x)==1 for x in (B1,E1,B2,E2)):
+        if not all(text.count(x)==1 for x in (B1,E1,B2,E2)):
+            raise RuntimeError('Partial hook detected; restore original file first')
+        # A GitHub ZIP may use a different extension folder name.
+        if f'/ "extensions" / {EXT.name!r} / "bootstrap.py"' in text:
             return text
-        raise RuntimeError('Partial hook detected; restore original file first')
+        text=remove_hooks(text)
     if text.count(A1)!=1 or text.count(A2)!=1:
         raise RuntimeError('Unsupported Forge initialization.py layout; no files changed')
     early='\n'.join([B1,'    _forge_aimdo_boot = None','    try:','        import importlib.util as _aimdo_importlib','        from pathlib import Path as _AIMDOPath',f'        _aimdo_path = _AIMDOPath(__file__).resolve().parents[1] / "extensions" / {EXT.name!r} / "bootstrap.py"','        if _aimdo_path.is_file():','            _aimdo_spec = _aimdo_importlib.spec_from_file_location("_forge_aimdo_bootstrap", _aimdo_path)','            _forge_aimdo_boot = _aimdo_importlib.module_from_spec(_aimdo_spec)','            sys.modules[_aimdo_spec.name] = _forge_aimdo_boot','            _aimdo_spec.loader.exec_module(_forge_aimdo_boot)','            _forge_aimdo_boot.before_torch()','    except Exception as _aimdo_exc:','        raise RuntimeError("Forge Dynamic VRAM bootstrap failed; disable or uninstall the extension") from _aimdo_exc',E1,''])
@@ -60,31 +64,67 @@ def disable():
     print('AIMDO disabled for default config.json. Fully restart Forge.')
 
 
-def main():
+def archive_test_tools():
+    # Upgrades unpacked over a test build may still contain the old UI script.
+    # Preserve it, the old documentation and benchmark code outside scripts/.
+    # Never remove benchmark-results, config or model files.
+    legacy=('scripts/forge_dynamic_vram_benchmark.py','native_benchmark.py',
+            'BENCHMARK_RU.txt','NF4_TEST.md','tests/test_native_benchmark.py')
+    present=[EXT/name for name in legacy if (EXT/name).is_file()]
+    if not present:
+        return
+    root=EXT/'test-build-backup'
+    root.mkdir(exist_ok=True)
+    backup=Path(tempfile.mkdtemp(prefix='legacy-',dir=root))
+    for path in present:
+        dest=backup/path.relative_to(EXT)
+        dest.parent.mkdir(parents=True,exist_ok=True)
+        shutil.move(str(path),str(dest))
+
+
+def check_location():
     if not FILE.is_file() or EXT.parent.name!='extensions':
-        raise RuntimeError('Extract Forge-Dynamic-VRAM into Forge/ extensions/ first')
+        raise RuntimeError('Extract Forge-Dynamic-VRAM directly into Forge/extensions first')
+
+
+def install(quiet=False):
+    check_location()
+    old=FILE.read_text(encoding='utf-8-sig')
+    new=add_hooks(old) # Verify before installing package or modifying source.
+    try: installed=importlib.metadata.version('comfy-aimdo')
+    except importlib.metadata.PackageNotFoundError:installed=None
+    changed=installed!='0.6.0' or new!=old
+    if installed!='0.6.0':
+        # No torch or CUDA dependency replacements.
+        cmd=['uv','pip','install','--python',sys.executable,'--no-deps','comfy-aimdo==0.6.0'] if shutil.which('uv') else [sys.executable,'-m','pip','install','--no-deps','comfy-aimdo==0.6.0']
+        if quiet:
+            result=subprocess.run(cmd,capture_output=True,text=True,errors='replace')
+            if result.returncode:
+                raise RuntimeError('comfy-aimdo installation failed:\n'+result.stdout+'\n'+result.stderr)
+        else:
+            subprocess.run(cmd,check=True)
+    if new!=old:
+        backup=FILE.with_name(FILE.name+'.before-forge-aimdo.bak')
+        if not backup.exists():shutil.copy2(FILE,backup)
+        atomic_write(FILE,new)
+    archive_test_tools()
+    if not quiet or changed:
+        print('[Forge Dynamic VRAM] Installed. Enable in Settings > Forge Dynamic VRAM and fully restart Forge.')
+
+
+def main():
+    check_location()
     command=sys.argv[1] if len(sys.argv)>1 else 'install'
     if command=='disable':
         disable();return
-    old=FILE.read_text(encoding='utf-8-sig')
     if command=='uninstall':
+        old=FILE.read_text(encoding='utf-8-sig')
         new=remove_hooks(old)
         if new!=old:atomic_write(FILE,new)
         disable()
         print('Bootstrap hooks removed. Existing packages and files retained.');return
     if command!='install':raise RuntimeError('Unknown command')
-    new=add_hooks(old) # Verify before installing package or modifying source.
-    try: installed=importlib.metadata.version('comfy-aimdo')
-    except importlib.metadata.PackageNotFoundError:installed=None
-    if installed!='0.6.0':
-        # No torch or CUDA dependency replacements.
-        cmd=['uv','pip','install','--python',sys.executable,'--no-deps','comfy-aimdo==0.6.0'] if shutil.which('uv') else [sys.executable,'-m','pip','install','--no-deps','comfy-aimdo==0.6.0']
-        subprocess.run(cmd,check=True)
-    if new!=old:
-        backup=FILE.with_name(FILE.name+'.before-forge-aimdo.bak')
-        if not backup.exists():shutil.copy2(FILE,backup)
-        atomic_write(FILE,new)
-    print('Installed. Start Forge normally, enable Settings > Forge Dynamic VRAM, Apply settings, CLOSE Forge and launch again.')
+    install()
 
 if __name__=='__main__':
     main()

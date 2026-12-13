@@ -1,45 +1,38 @@
 # Forge Dynamic VRAM
 
-**Experimental — v0.0.28 EXCLUSIVE**
+v0.0.29-rc1 — release candidate for Forge Neo.
 
-A community experiment integrating ComfyUI's AIMDO-based dynamic memory management into Forge Neo. For supported native ModelPatcher models, exclusive mode replaces Forge's original weight loading/budget/offload policy rather than running two memory managers together. CUDA computation, attention and the existing allocator remain in Forge.
-
-This is not a complete port of ComfyUI ModelPatcherDynamic. It is not an official Forge or ComfyUI project. Use a separate test installation and keep backups.
-
-## Requirements
-
-- Compatible Forge Neo revision and NVIDIA CUDA GPU.
-- PyTorch 2.8 or newer; tested primarily on a single RTX 4070 with 12 GB VRAM and approximately 32 GB RAM.
-- Windows build 22000 or newer (or a supported Linux environment; Windows BAT launchers are provided).
-- The installer installs `comfy-aimdo==0.6.0` without replacing dependencies. Do not mix the experiment with CPU mode or expandable segments.
+AIMDO-based dynamic memory management for supported Forge ModelPatcher weights. This is an independent community project, not an official Forge or ComfyUI component. Forge retains its CUDA computations and attention backends.
 
 ## Installation
 
-1. Close Forge completely. Back up any existing extension directory **outside** `extensions`.
-2. Extract the release ZIP so that the folder is `Forge/extensions/Forge-Dynamic-VRAM`. Do not nest the repository or release directory a second time.
-3. Run `Install.bat` (or `manage.py install` using Forge's Python). The guarded installer patches the initialization hooks and backs up the original source.
-4. Start Forge, enable **Settings > Forge Dynamic VRAM**, apply settings, then fully close and restart Forge.
-5. Confirm the console reports v0.0.28 EXCLUSIVE.
+1. Close Forge. If updating, back up the old extension outside the extensions directory.
+2. Install via Extensions > Install from URL, or extract the ZIP into Forge/extensions/Forge-Dynamic-VRAM (one directory level).
+3. Start Forge normally. The standard extension installer installs the required AIMDO version and guarded initialization hooks automatically. It does not replace PyTorch or CUDA dependencies.
+4. In Settings > Forge Dynamic VRAM, enable Dynamic VRAM (AIMDO), apply settings and fully restart Forge. Existing enabled settings are preserved.
+5. The console displays `[Forge Dynamic VRAM] v0.0.29-rc1: AIMDO enabled`.
 
-To disable the experiment, run `Disable.bat` and restart. To remove the initialization hooks, run `Uninstall.bat` before removing the extension. The scripts do not uninstall packages or delete model files. Do not disable your OS page file.
+If automatic installation is skipped (e.g. --skip-install), run Install.bat manually with Forge closed. The manual installer also remains available for repair. Disable via Settings or Disable.bat and fully restart. To uninstall, close Forge, run Uninstall.bat and remove the extension directory before restarting. No model files or dependencies are removed by these scripts.
 
-## What is new in v0.0.28
+The installer preserves old benchmark files from an overlaid test build in test-build-backup; existing benchmark-results remain untouched.
 
-- Inactive dirty ModelMMAP working sets use the existing RAM cleanup headroom (10% of RAM, clamped to 2–10 GiB) instead of a separate fixed 6 GiB threshold.
-- Incoming and shared mappings remain protected; synchronization and cleanup under memory pressure remain in place.
-- The previous VBAR priority policy, quantization and LoRA handling remain unchanged.
-- Includes the native txt2img benchmark with model, VAE/text encoder, LoRA and repeat options.
+## Requirements
 
-## Known limitations
+- Compatible Forge Neo, NVIDIA CUDA, PyTorch 2.8+.
+- Windows build 22000+ or supported Linux (use Forge Python to run manage.py install for manual Linux installation).
+- comfy-aimdo==0.6.0, installed without dependency upgrades.
+- CPU mode and expandable segments are incompatible with AIMDO. Keep the system page file enabled.
 
-Support is limited to tested model patchers and operators. ControlNet, arbitrary third-party weight wrappers and some quantization/LoRA combinations are not supported. Unsupported cases can fail instead of silently switching back to the original manager. Performance varies by architecture; some runs may be slower than native Forge. High RAM pressure and paging are possible.
+## What's new
 
-A local benchmark session reported 100/100 successful generations across nine models and seven architecture families. This is a result on one configuration, not a guarantee of general stability or performance. The source archive includes historical Russian documentation (`README_RU.txt`) and current benchmark instructions (`BENCHMARK_RU.txt`).
+- Prequantized bitsandbytes NF4 inference through AIMDO with Forge BnB NF4 Compat. NF4-targeted LoRA, FP4 and on-load BnB quantization are not supported by this adapter.
+- Nunchaku INT4 inference can coexist with AIMDO on the tested Forge revision: Nunchaku retains its own quantized layer offloading; AIMDO manages supported ordinary layers, encoders and VAE. This is not full AIMDO control of Nunchaku.
+- Automatic installation, concise console, no benchmark UI or benchmark runtime in the release build. Diagnostic builds remain available separately. Startup smoke tests still execute; failures and warnings remain visible.
+
+## Limitations
+
+Only supported operators and patchers are managed; unsupported cases fail rather than silently reverting to Forge's native weight manager. ControlNet, arbitrary third-party wrappers and some quantization/LoRA combinations remain unsupported. Performance and RAM pressure vary. Tested on RTX 4070, Forge Neo 2.33.1, PyTorch 2.14.0+cu130; not a guarantee of other setups. The release packaging changes still require a real Forge startup/generation check.
 
 ## License
 
-GNU GPL version 3; see the LICENSE included with the source archive. Third-party components retain their licenses.
-
-## Releases
-
-The v0.0.28 release is designated a **pre-release**, not a stable version. The original verified archive will be published without modifications to its source files.
+GNU GPL-3.0; see LICENSE. Third-party components retain their licenses.

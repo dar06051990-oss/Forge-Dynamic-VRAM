@@ -14,8 +14,8 @@ def active():
 
 
 def settings():
-    status=getattr(bootstrap(),'status','Bootstrap not installed — run Install.bat first')
-    info=shared.OptionInfo(False,'Dynamic VRAM (AIMDO) — experimental',section=('forge_aimdo','Forge Dynamic VRAM'),category_id='system')
+    status=getattr(bootstrap(),'status','Not installed — restart Forge without --skip-install, or run Install.bat')
+    info=shared.OptionInfo(False,'Dynamic VRAM (AIMDO)',section=('forge_aimdo','Forge Dynamic VRAM'),category_id='system')
     info.info('Current process: '+status+'. Apply settings and fully close/relaunch Forge (not Reload UI).')
     shared.opts.add_option(OPTION,info)
     if active():

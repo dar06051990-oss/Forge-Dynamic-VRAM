@@ -47,8 +47,6 @@ def before_torch():
         if hasattr(args,key) and getattr(args,key)!=value:
             setattr(args,key,value)
             ignored.append(key)
-    if ignored:
-        print('[Forge Dynamic VRAM] In-memory launch overrides (saved arguments untouched): '+', '.join(ignored))
     try:
         import comfy_aimdo.control as c
         if not c.init(simple_vram_headroom=1024**3, nvml_pressure=True):
@@ -73,10 +71,10 @@ def after_torch():
     if device.type != 'cuda':
         raise RuntimeError('[Forge Dynamic VRAM] Expected CUDA device. Disable the experiment and restart.')
     index = device.index if device.index is not None else torch.cuda.current_device()
+    if hasattr(control, 'set_log_warning'):
+        control.set_log_warning()
     if not control.init_devices([(index, 0)]):
         raise RuntimeError('[Forge Dynamic VRAM] Native device initialization failed. Disable the experiment and fully restart Forge.')
-    control.set_log_info()
-    print('[Forge Dynamic VRAM] PyTorch allocator: ' + torch.cuda.memory.get_allocator_backend())
     pending_spec = importlib.util.spec_from_file_location('_forge_aimdo_pending', ROOT/'pending.py')
     pending = importlib.util.module_from_spec(pending_spec)
     sys.modules[pending_spec.name] = pending
@@ -99,8 +97,8 @@ def after_torch():
     runtime.install_file_backing()
     active = True
     suppress_gpu_weights_extension()
-    status = 'ENABLED — exclusive experimental model-patcher manager; no native fallback'
-    print('[Forge Dynamic VRAM] ' + status)
+    status = 'ENABLED — AIMDO (exclusive for supported weights)'
+    print('[Forge Dynamic VRAM] v0.0.29-rc1: AIMDO enabled')
 
 
 def suppress_gpu_weights_extension():
@@ -113,7 +111,6 @@ def suppress_gpu_weights_extension():
     def load_module(path):
         file=Path(path).resolve()
         if file.name.lower()=='gpu_weights_per_preset.py' and file.parent.name.lower()=='scripts' and file.parent.parent.parent==ROOT.parent:
-            print('[Forge Dynamic VRAM] GPU Weights per Preset: disabled for this process')
             dummy=types.ModuleType(file.name)
             dummy.__file__=str(file)
             return dummy

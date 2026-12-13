@@ -114,7 +114,6 @@ def assignment_bridge(original,classes,quantized_assign=None):
             layer._forge_aimdo_logical_dtype=logical
         if work is None:return load_with_model_mode(original,model,sd,*args,**kwargs)
         result=load_with_model_mode(original,model,work,*args,**kwargs)
-        print(f'[Forge Dynamic VRAM] Native ModelMMAP assignment: {type(model).__name__}; {count} tensors, {stored/MIB:.1f} MiB; eager dtype copies avoided={avoided/MIB:.1f} MiB')
         return result
     return load
 

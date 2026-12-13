@@ -74,7 +74,6 @@ def probe(device):
     v.free_memory(1 << 60)
     del a, v
     torch.cuda.empty_cache()
-    print('[Forge Dynamic VRAM] Real VBAR allocation / numerical probe: PASS')
     # Exercise the actual allocator + asynchronous pin lifetime before hooking
     # Forge. Check a kernel result, not just successful API calls.
     v = ModelVBAR(64*MIB, device.index if device.index is not None else torch.cuda.current_device())
@@ -102,7 +101,6 @@ def probe(device):
     v.free_memory(1<<60)
     del a,v
     torch.cuda.empty_cache()
-    print('[Forge Dynamic VRAM] Deferred unpin / Linear probe: PASS')
     # Exercise aligned gathered weight/bias views and multi-layer event leases.
     v = ModelVBAR(64*MIB, device.index if device.index is not None else torch.cuda.current_device())
     v.prioritize()
@@ -132,7 +130,6 @@ def probe(device):
     v.free_memory(1<<60)
     del a,v
     torch.cuda.empty_cache()
-    print('[Forge Dynamic VRAM] Gathered weight/bias + grouped event probe: PASS')
     ring=TransferRing(device)
     try:
         sources={'weight':torch.nn.Parameter(torch.ones((32,32)),requires_grad=False),
@@ -146,7 +143,6 @@ def probe(device):
         if not bool(torch.all(y==33).item()):raise RuntimeError('AIMDO transfer probe: incorrect result')
         del w,b,y
     finally:ring.close()
-    print('[Forge Dynamic VRAM] HostBuffer / VRAMBuffer async transfer probe: PASS')
     # Verify both direct native file -> GPU and host cache -> GPU transfers
     # with a real safetensors file before patching any Forge loader.
     import tempfile
@@ -207,8 +203,6 @@ def probe(device):
             raise RuntimeError('Deferred dtype conversion probe failed')
         torch.cuda.synchronize(device)
         del mapped,converted,sources,source,dest
-    print('[Forge Dynamic VRAM] ModelMMAP / deferred GPU dtype / file-slice transfer probe: PASS')
-    print('[Forge Dynamic VRAM] Resident VBAR file / pinned cache numerical probe: PASS')
     # Real CUDA verification for the device bridge and selective retirement.
     # The earlier VBAR probes verify actual mapped-weight operations separately.
     with torch.inference_mode():
@@ -230,7 +224,6 @@ def probe(device):
             raise RuntimeError('AIMDO selective fixed-tensor retirement probe failed')
         del embedding,original_weight,result,indices,expected
     torch.cuda.empty_cache()
-    print('[Forge Dynamic VRAM] CPU embedding indices / selective retirement numerical probe: PASS')
 
 
 def packed_probe(device):
@@ -281,8 +274,6 @@ def packed_probe(device):
                 del w,y,parts
             finally:ring.close()
         PACKED_READY=True
-        print('[Forge Dynamic VRAM] Packed gathered async transfer numerical probe: PASS')
-        print('[Forge Dynamic VRAM] Packed INT8 + scale VBAR numerical probe: PASS')
     except (RuntimeError,ValueError,TypeError,AttributeError,MemoryError) as exc:
         PACKED_READY=False
         print('[Forge Dynamic VRAM] Packed INT8 probe FAILED; packed models disabled: '+str(exc))
@@ -336,7 +327,6 @@ def fp8_probe(device):
                             raise RuntimeError('FP8 VBAR numerical mismatch')
                         del matrix
                     if not packed:RAW_FP8_READY.add(dt)
-                    print(f'[Forge Dynamic VRAM] {kind if packed else dt} {"packed" if packed else "raw"} VBAR numerical probe: PASS')
                 except (RuntimeError,ValueError,TypeError,AttributeError,MemoryError,KeyError) as exc:
                     if packed:FP8_PACKED_FAILED.add(kind)
                     print(f'[Forge Dynamic VRAM] {kind if packed else dt} FP8 probe FAILED: {exc}')
@@ -536,7 +526,6 @@ def prepare_offline_convrot(state):
         finally:
             PENDING.append(alloc,(layer,))
     PENDING.drain()
-    print(f'[Forge Dynamic VRAM] Offline ConvRot: {prepared}/{len(targets)} packed weights prepared in VBAR in {time.perf_counter()-start:.3f}s')
 
 
 def dense_patch_version(values):
@@ -639,9 +628,7 @@ def close_transfer():
     if TRANSFER is not None:
         host_bytes=sum(slot.capacity for slot in TRANSFER.slots)
         cache_bytes=PIN_CACHE.bytes if PIN_CACHE is not None else 0
-        print(f'[Forge Dynamic VRAM] Before ring close: PID={os.getpid()}, prepared_host={cache_bytes/MIB:.1f} MiB, ring_host={host_bytes/MIB:.1f} MiB, known_host_bytes={(host_bytes+cache_bytes)/MIB:.1f} MiB')
         TRANSFER.close()
-        print('[Forge Dynamic VRAM] '+TRANSFER.stats())
         TRANSFER=None
 
 
@@ -674,7 +661,6 @@ def release(root):
         layer.parameters_manual_cast = old
         entries.clear()
     state.layers.clear()
-    print(f'[Forge Dynamic VRAM] Released {state.name} VBAR: hits={state.hits}, loads={state.misses}, fallback={state.fallback}; event waits={PENDING.waits}, events={PENDING.events}, queue peak={PENDING.peak}')
     if state.vbar is not None:
         state.vbar.free_memory(1<<60)
     ACTIVE_ROOTS.discard(root)
@@ -771,8 +757,6 @@ def prepare(patcher, spec):
             keys=[id(layer) for layer in state.layers]
             keys.extend(patch.cache_key for _,entry in state.layers.values() for patch in entry['patches'].values())
             PIN_CACHE.bind(root,DEVICE,keys,state.staged).active=True
-        print(f'[Forge Dynamic VRAM] {state.name} file-backed staged weights: {file_bytes/MIB:.1f}/{state.staged/MIB:.1f} MiB')
-        print(f'[Forge Dynamic VRAM] AIMDO {state.name} staged: {state.staged/MIB:.1f} MiB; fixed: {state.fixed/MIB:.1f} MiB; layers: {len(state.layers)}; zero-copy normalized inference weights: {state.normalized}; packed layers: {state.quantized}; raw FP8 layers: {state.raw_fp8}; LoRA parameters: {state.patch_count}')
     except BaseException:
         release(root)
         move_fixed_to_cpu(root)
@@ -1038,28 +1022,12 @@ def require_plan(patcher, force=False):
 
 
 def report(state):
-    counts = (state.hits,state.misses,state.fallback)
-    if counts != state.last_report:
-        h,m,f = (a-b for a,b in zip(counts,state.last_report))
-        if PIN_CACHE is not None:
-            print('[Forge Dynamic VRAM] '+PIN_CACHE.stats()+f'; direct file reads={FILE_READS}')
-        print(f'[Forge Dynamic VRAM] {state.name} VBAR stats: hits={h}, loads={m}, fallback={f}; resident={state.loaded()/MIB:.1f} MiB')
-        groups=getattr(state,'groups',())
-        offline=[entry['offline'] for _,entry in state.layers.values() if entry.get('offline')]
-        if offline:
-            print(f"[Forge Dynamic VRAM] {state.name} offline ConvRot: targets={len(offline)}, cumulative requantizations={sum(p.merges for p in offline)}")
-        dense=[entry for _,entry in state.layers.values() if 'dense_size' in entry]
-        if dense:
-            print(f"[Forge Dynamic VRAM] {state.name} INT8 offline LoRA: targets={len(dense)}, cumulative fills={sum(e.get('dense_fills',0) for e in dense)}, reuse={sum(e.get('dense_hits',0) for e in dense)}")
-        if groups:
-            print(f"[Forge Dynamic VRAM] {state.name} group totals: prefetch fills={sum(getattr(g,'fills',0) for g in groups)}, consumed={sum(getattr(g,'consumed',0) for g in groups)}, resident block hits={sum(getattr(g,'range_hits',0) for g in groups)}, combined={sum(getattr(g,'combinations',0) for g in groups)}, combined reuse={sum(getattr(g,'reuses',0) for g in groups)}")
-        state.last_report = counts
+    state.last_report = (state.hits, state.misses, state.fallback)
 
 
 def retire(patcher):
     release(patcher.model)
     moved=move_fixed_to_cpu(patcher.model)
-    print(f'[Forge Dynamic VRAM] Retired {type(patcher.model).__name__}: {moved} fixed device tensors offloaded; CPU weights untouched')
     patcher.current_device = patcher.offload_device
 
 
@@ -1094,7 +1062,6 @@ def assign_packed_storage(model):
                 parts[n]=t;count+=1;stored+=t.numel()*t.element_size()
         with torch.inference_mode(False),torch.no_grad():
             layer._parameters['weight']=torch.nn.Parameter(rebuild(w,parts,QuantizedTensor),requires_grad=False)
-    if physical:print(f'[Forge Dynamic VRAM] Packed physical ModelMMAP: {count} components, {stored/MIB:.1f}/{physical/MIB:.1f} MiB')
 
 
 def install_file_backing():
@@ -1119,7 +1086,6 @@ def install_file_backing():
             module.load_state_dict=assign
     from backend.patcher.vae import VAE
     VAE.__init__=vae_dtype_bridge(VAE.__init__,MANAGED_CLASSES)
-    print('[Forge Dynamic VRAM] ModelMMAP file-slice loader + deferred assignment installed; VAE dtype bridge active')
 
 
 def install_sampler():
@@ -1129,7 +1095,6 @@ def install_sampler():
     sampler=import_module('backend.sampling.sampling_function')
     if sampler.memory_management is mm:
         sampler.memory_management=SamplingMemory(mm,vbars_analyze,lambda:pending_bound(PENDING))
-        print('[Forge Dynamic VRAM] Sampler: physical free + reclaimable VBAR (native reserve remains disabled)')
 
 
 def prioritize_prompt_denoiser(manager,states):
@@ -1156,7 +1121,6 @@ def install(device, clip_class=None):
     old_loaded_size = ModelPatcher.loaded_size
     if clip_class is not None:
         clip_class.process_tokens = clip_token_bridge(clip_class.process_tokens)
-        print('[Forge Dynamic VRAM] CLIP token device bridge installed; managed Embedding index bridge enabled')
 
     def conditioning_role(name):
         name=name.lower()
@@ -1282,7 +1246,7 @@ def install(device, clip_class=None):
             if state.fallback!=before:state.streamed.add(layer)
             else:state.streamed.discard(layer)
         if not state.reported:
-            print(f'[Forge Dynamic VRAM] First real {state.name} {type(layer).__name__} executed through VBAR')
+            pass  # Diagnostics are available in test builds.
             state.reported=True
         return w,b,Lease(pinned[0] if pinned else None,(w,b,layer.weight,layer.bias),state,layer,ring)
 
@@ -1402,7 +1366,6 @@ def install(device, clip_class=None):
                 if candidates:
                     torch.cuda.synchronize(DEVICE)
                     n=bounce_dirty(candidates)
-                    print(f'[Forge Dynamic VRAM] Inactive ModelMMAP working sets released: {n}; RAM available={psutil.virtual_memory().available/MIB:.0f} MiB; before={available/MIB:.0f} MiB; headroom={PIN_CACHE.headroom/MIB:.0f} MiB')
         if PIN_CACHE is not None:
             PIN_CACHE.activate(requested,DEVICE)
             if changed:
@@ -1446,12 +1409,8 @@ def install(device, clip_class=None):
                 if TRANSFER is None:TRANSFER=TransferRing(DEVICE,PIN_CACHE)
                 if not TRANSFER.reserved:
                     count=TRANSFER.reserve(max(sizes))
-                    print(f'[Forge Dynamic VRAM] Phase transfer workspace: {count}/2 slots; {TRANSFER.reserved/MIB:.1f} MiB')
         for record in mm.current_loaded_models:
             record.currently_used = record.model is not None and record.model.model in ACTIVE_ROOTS
-        print('[Forge Dynamic VRAM] AIMDO active: '+', '.join(type(m.model).__name__ for m in unique))
-        if seen!=requested:
-            print('[Forge Dynamic VRAM] Conditioning companion retained: '+', '.join(type(root).__name__ for root in ACTIVE_ROOTS if id(root) not in requested))
 
     def free_memory(memory_required,device,keep_loaded=None):
         # Explicit callers may request room for activations/external modules.
@@ -1556,4 +1515,3 @@ def install(device, clip_class=None):
     mm.unpin_memory=lambda tensor:None
     mm.use_more_memory=lambda *a,**k:None
     INSTALLED=True
-    print('[Forge Dynamic VRAM] v0.0.29-test1 EXCLUSIVE (NF4 experiment): Forge weight budget / reserve / swap OFF; AIMDO manages supported model patchers')

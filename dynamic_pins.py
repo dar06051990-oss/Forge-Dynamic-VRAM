@@ -368,7 +368,6 @@ class DynamicPins:
         if state.metrics:
             summary="; ".join(f"{name}={n} calls/{size/MIB:.1f} MiB/{duration*1000:.1f} ms"
                               for name,(n,size,duration) in state.metrics.items())
-            print(f"[Forge Dynamic VRAM] Pin operations gen={self.generation_number} phase={self.phase} model={state.label}: {summary}")
             state.metrics.clear()
 
     def flush_metrics(self):

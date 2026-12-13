@@ -1,0 +1,20 @@
+name: Check release candidate
+on:
+  push:
+    branches: ['release/v0.0.29-rc1']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m compileall -q .
+      - run: python -m unittest discover -s tests -p test_install.py -v
+      - run: |
+          test ! -f scripts/forge_dynamic_vram_benchmark.py
+          test ! -f native_benchmark.py
