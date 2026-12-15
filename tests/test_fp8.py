@@ -26,7 +26,7 @@ class FP8Eligibility(unittest.TestCase):
         device=torch.device('cuda:0')
         self.ns=dict(torch=torch,DTYPES=DTYPES,FP8_DTYPES=FP8,RAW_FP8_READY=set(FP8),FP8_PACKED_FAILED=set(),
                      PACKED_READY=True,DEVICE=device,STATES=weakref.WeakKeyDictionary(),MANAGED_CLASSES=(torch.nn.Linear,torch.nn.RMSNorm,torch.nn.Embedding),
-                     QuantizedTensor=Q,eligible_layer=eligible_layer,components=components,layout=layout,aligned=aligned,MIB=1024**2,
+                     ops=None,is_bnb=lambda layer,ops:False,QuantizedTensor=Q,eligible_layer=eligible_layer,components=components,layout=layout,aligned=aligned,MIB=1024**2,
                      mm=types.SimpleNamespace(get_total_memory=lambda d:12*1024**3))
         load_functions({'plan','require_plan'},self.ns)
         self.patcher=types.SimpleNamespace(model=None,load_device=device,offload_device=torch.device('cpu'),
@@ -70,11 +70,17 @@ class FP8Eligibility(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,r'0\.foo.*torch\.int64.*shape=\(4,\).*native fallback is prohibited'):
             self.ns['require_plan'](self.patcher)
 
-    def test_raw_fp8_lora_remains_rejected(self):
-        layer=torch.nn.Linear(32,32,bias=False);layer.weight=torch.nn.Parameter(torch.ones(32,32).to(FP8[0]),requires_grad=False)
-        self.patcher.patches={'0.weight':[object()]}
-        spec,reason=self.plan(torch.nn.Sequential(layer))
-        self.assertIsNone(spec);self.assertIn('LoRA',reason)
+    def test_raw_fp8_lora_targets_keep_storage(self):
+        for dtype in FP8:
+            layer=torch.nn.Linear(32,32,bias=False)
+            layer.weight=torch.nn.Parameter(torch.ones(32,32).to(dtype),requires_grad=False)
+            self.patcher.patches={'0.weight':[object()]}
+            spec,reason=self.plan(torch.nn.Sequential(layer))
+            self.assertEqual(reason,'')
+            self.assertEqual(spec[1],1024)
+            self.assertEqual(layer.weight.dtype,dtype)
+            self.ns['RAW_FP8_READY'].remove(dtype)
+            self.assertIn('probe did not pass',self.plan(torch.nn.Sequential(layer))[1])
 
     def test_raw_fp8_noncontiguous_rejected(self):
         layer=torch.nn.Linear(4,4,bias=False);layer.weight=torch.nn.Parameter(torch.ones(4,4).to(FP8[0]).t(),requires_grad=False)
@@ -111,6 +117,98 @@ class FP8Numerics(unittest.TestCase):
                 self.assertEqual(layer.weight.dtype,dt)
             self.assertIsNone(b)
         self.assertEqual((state.hits,state.misses,state.fallback),(1,2,1))
+
+    def test_retire_obsolete_fp8_before_conditioning_only_at_top_level(self):
+        retired=[]
+        ns=dict(release=retired.append)
+        load_functions({'prioritize_prompt_denoiser'},ns)
+        model=object()
+        patcher=types.SimpleNamespace(model=model,patches_uuid='new')
+        state=types.SimpleNamespace(uuid='previous',raw_fp8=2,vbar=None,patch_count=1)
+        manager=types.SimpleNamespace(denoisers=[lambda:patcher],frames=[set(),set()])
+        def enter():
+            ns['prioritize_prompt_denoiser'](manager,{model:state})
+        enter()
+        manager.frames.pop()
+        state.patch_count=0
+        enter()
+        state.patch_count=1
+        state.uuid='new'
+        enter()
+        self.assertFalse(retired)
+        state.uuid='previous'
+        enter()
+        self.assertEqual(retired,[model])
+
+    def test_online_fp8_live_strength_keeps_source_immutable(self):
+        ns=dict(torch=torch,DTYPES=DTYPES)
+        load_functions({'online_fp8'},ns)
+        for dtype in FP8:
+            base=torch.ones(8,8).to(dtype)
+            for compute in (torch.float16,torch.bfloat16):
+                def patch(value):
+                    self.assertEqual(value.dtype,compute)
+                    return value.add_(strength)
+                for strength in (0.5,0.25,0.,0.5):
+                    result=ns['online_fp8'](base,[patch],compute)
+                    self.assertTrue(torch.all(result==1+strength))
+                    self.assertTrue(torch.all(base.float()==1))
+            with self.assertRaises(RuntimeError):
+                ns['online_fp8'](base,[patch],dtype)
+
+    def test_patched_host_reload_skips_double_merge(self):
+        for dtype in FP8:
+            layer=torch.nn.Linear(4,4,bias=False)
+            layer.weight=torch.nn.Parameter(torch.ones(4,4).to(dtype),requires_grad=False)
+            geometry,size=layout([('weight',layer.weight)])
+            buf=torch.zeros(size,dtype=torch.uint8)
+            def unexpected(*args):
+                self.fail('double merge of a prepared FP8 page')
+            entry=dict(alloc=(None,0,size),geometry=geometry,signature=None,versions={},views={},
+                       patches={'weight':types.SimpleNamespace(prepare=unexpected)},fp8_offline=('weight',))
+            state=types.SimpleNamespace(layers={layer:(False,entry)},hits=0,misses=0,fallback=0)
+            def refill(key,geometry,sources,views,stale,cold):
+                views['weight'].copy_(torch.full((4,4),1.5).to(dtype))
+                return ('weight',)
+            ring=types.SimpleNamespace(find=lambda *_:None,copy_resident=refill)
+            ns=dict(torch=torch,weakref=weakref,DEVICE=torch.device('cpu'),PIN_CACHE=None,
+                    vbar_fault=lambda _:1,vbar_signature_compare=lambda a,b:a==b,
+                    aimtorch=types.SimpleNamespace(aimdo_to_tensor=lambda *_:buf))
+            load_functions({'fetch_group','fetch_components','group_sources'},ns)
+            for _ in range(2):
+                result,_=ns['fetch_group'](state,layer,torch.bfloat16,[],ring)
+                self.assertTrue(torch.all(result==1.5))
+
+    def test_offline_fp8_cache_and_eviction(self):
+        for dtype in FP8:
+            layer=torch.nn.Linear(4,4,bias=False)
+            layer.weight=torch.nn.Parameter(torch.ones(4,4).to(dtype),requires_grad=False)
+            geometry,size=layout([('weight',layer.weight)])
+            buf=torch.zeros(size,dtype=torch.uint8)
+            patch=types.SimpleNamespace(prepare=lambda *_:0.5)
+            entry=dict(alloc=(None,0,size),geometry=geometry,signature=None,versions={},views={},
+                       patches={'weight':patch},fp8_offline=('weight',))
+            state=types.SimpleNamespace(layers={layer:(False,entry)},hits=0,misses=0,fallback=0)
+            calls=[]
+            def merge(base,strength,stored,requested):
+                calls.append(stored)
+                return (base.float()+strength).to(stored)
+            sig=[1]
+            ns=dict(torch=torch,weakref=weakref,DEVICE=torch.device('cpu'),PIN_CACHE=None,
+                    vbar_fault=lambda _:sig[0],vbar_signature_compare=lambda a,b:a==b,
+                    apply_lora=merge,aimtorch=types.SimpleNamespace(aimdo_to_tensor=lambda *_:buf))
+            load_functions({'fetch_group','fetch_components','group_sources'},ns)
+            for generation in (1,1,2,2,None,3):
+                sig[0]=generation
+                w,_=ns['fetch_group'](state,layer,torch.bfloat16,[])
+                self.assertTrue(torch.all(w==1.5))
+                self.assertTrue(torch.all(layer.weight.float()==1))
+            self.assertEqual(calls,[dtype]*4)
+            with torch.no_grad():
+                layer.weight.copy_(torch.full((4,4),2.).to(dtype))
+            w,_=ns['fetch_group'](state,layer,torch.bfloat16,[])
+            self.assertTrue(torch.all(w==2.5))
+            self.assertEqual(len(calls),5)
 
     def test_raw_fp8_numerics_and_reloads(self):
         for dt in FP8:

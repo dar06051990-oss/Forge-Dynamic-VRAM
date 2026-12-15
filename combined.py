@@ -326,8 +326,10 @@ class BlockPrefetch:
                     entry.pop('dense_version',None)
                     if entry.get('offline') is not None:
                         entry['offline'].valid=False
-                    self.ring().copy_resident(id(layer),entry['geometry'],sources,views,list(sources),
-                                              sources.keys()-entry['versions'].keys())
+                    processed=self.ring().copy_resident(id(layer),entry['geometry'],sources,views,list(sources),
+                                                        sources.keys()-entry['versions'].keys())
+                    if processed:
+                        entry['merged_float']=set(processed)
                     for name,tensor in sources.items():
                         entry['versions'][name]=(weakref.ref(tensor),tensor._version)
                         mark_dirty(tensor)

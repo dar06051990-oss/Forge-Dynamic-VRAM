@@ -133,7 +133,7 @@ def after_torch():
         fast_ready = True
         suppress_gpu_weights_extension()
         status = 'Fast switching ready — requested mode applies at the next normal generation'
-        print('[Forge Dynamic VRAM] v0.0.29: '+status)
+        print('[Forge Dynamic VRAM] v0.0.30 EXCLUSIVE: '+status)
         return
     from backend.text_processing._comfy import SDClipModel
     runtime.install(device, clip_class=SDClipModel)
@@ -141,7 +141,7 @@ def after_torch():
     active = True
     suppress_gpu_weights_extension()
     status = 'ENABLED — AIMDO (exclusive for supported weights)'
-    print('[Forge Dynamic VRAM] v0.0.29: AIMDO enabled')
+    print('[Forge Dynamic VRAM] v0.0.30 EXCLUSIVE: AIMDO enabled')
 
 
 def suppress_gpu_weights_extension():

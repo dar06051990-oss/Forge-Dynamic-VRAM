@@ -1,4 +1,6 @@
-Forge Dynamic VRAM v0.0.29
+Forge Dynamic VRAM v0.0.30 EXCLUSIVE
+
+Добавлена поддержка LoRA для обычных весов FP8 (E4M3FN и E5M2). В режиме OFF AIMDO повторно использует обработанные веса в VBAR и существующих буферах RAM, пока адаптер и исходные веса не изменились. В режиме ON LoRA применяется к отдельной копии в вычислительном типе данных.
 
 Установка:
 - Через Extensions / Install from URL: https://github.com/dar06051990-oss/Forge-Dynamic-VRAM.git, затем полностью перезапустить Forge.

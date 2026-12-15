@@ -33,6 +33,45 @@ class DynamicPinTests(unittest.TestCase):
         self.addCleanup(runtime.stop)
         self.addCleanup(self.manager.release,self.root,self.device)
 
+    def test_failed_registration_releases_view_then_retries(self):
+        import weakref
+        from dynamic_pins import pin_memory, get_pin
+        manager = self.manager
+        module = self.state.modules[0]
+        pool = SimpleNamespace(size=0)
+        pool.extend = lambda size, register: setattr(pool, "size", pool.size + size)
+        refs = []
+        class Buffer:
+            def __getitem__(self, selection):
+                view = torch.zeros(selection.stop - selection.start, dtype=torch.uint8)
+                refs.append(weakref.ref(view))
+                return view
+        def truncate(offset, do_unregister):
+            if len(refs) == 1:
+                self.assertIsNone(refs[-1]())
+            self.assertFalse(do_unregister)
+            pool.size = offset
+        pool.truncate = truncate
+        self.state.pools["weights"] = (pool, [], [-1], [0], [0], {})
+        with (patch("comfy_aimdo.torch.hostbuf_to_tensor", return_value=Buffer()),
+              patch.object(manager, "discard_cuda_async_error") as discard,
+              patch.object(manager, "ensure_pin_budget", return_value=True),
+              patch.object(torch.cuda.cudart(), "cudaHostRegister", create=True, side_effect=[1, 0, 0]) as register):
+            self.assertTrue(pin_memory(module, size=256))
+            discard.assert_called_once()
+            self.assertEqual(register.call_count, 2)
+            self.assertEqual(manager.TOTAL_PINNED_MEMORY, 256)
+            pin = get_pin(module)
+            self.assertIs(pin, refs[-1]())
+            self.assertEqual(self.state.reclaim(256, ["weights"], True), 256)
+            self.assertEqual(manager.TOTAL_PINNED_MEMORY, 0)
+            self.assertIs(get_pin(module), pin)
+            self.assertEqual(register.call_count, 3)
+            self.assertEqual(manager.TOTAL_PINNED_MEMORY, 256)
+            del pin
+        manager.release(self.root, self.device)
+        self.assertEqual((manager.bytes, manager.TOTAL_PINNED_MEMORY), (0, 0))
+
     def test_windows_paging_counter_unavailable(self):
         manager=self.manager
         manager.headroom=2*GIB

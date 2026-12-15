@@ -92,7 +92,7 @@ def _steal_pin(module, stack, buckets, size, priority, subset):
     del victim_pin["pin"]
     del victim_pin["stack_index"]
     del victim_pin["balancer_entry"]
-    for key in ("raw","event","versions"):
+    for key in ("raw","event","versions","fp8_merged"):
         victim_pin.pop(key,None)
 
     _add_to_bucket(module, module_pin, buckets, size, priority)
@@ -170,7 +170,7 @@ def pin_memory(module, subset="weights", size=None):
             hostbuf.truncate(offset, do_unregister=False)
             raise
         module.manager.discard_cuda_async_error()
-        del pin
+        pin = None  # Release the failed view before truncating the host buffer.
         hostbuf.truncate(offset, do_unregister=False)
         if attempt == 0:
             module.manager.free_registrations(size, evict_active=not fast)
@@ -485,6 +485,7 @@ class DynamicPins:
         if entry.get("event") is not None:
             entry["event"].synchronize()
         entry.pop("versions",None)
+        entry.pop("fp8_merged",None)
         offset = pool[1][entry["stack_index"]][1]
         try:
             for name,(start,n,dtype,shape) in geometry.items():

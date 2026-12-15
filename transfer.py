@@ -25,6 +25,7 @@ class Slot:
     def __init__(self,device):
         self.device=device
         self.host=self.gpu=self.cpu_raw=self.gpu_raw=None
+        self.fp8_merged=()
         self.capacity=0
         self.file_reads=0
         self.bounced_bytes=0
@@ -66,11 +67,16 @@ class Slot:
         self.capacity=size
         return True
 
-    def stage(self,stream,key,geometry,size,sources,cache=None,priority=1):
+    def stage(self,stream,key,geometry,size,sources,cache=None,priority=1,reuse_only=False):
         self.ticket=None
         self.refs=tuple(sources.values())
         with torch.cuda.stream(stream):
-            item=cache.get(key,geometry,size,sources,versions,unchanged,gpu=self.gpu_raw,stream=stream,priority=priority) if cache is not None else None
+            item=None
+            if cache is not None:
+                if reuse_only:
+                    item=cache.lookup(key,sources,unchanged,allow_unregistered=True)
+                else:
+                    item=cache.get(key,geometry,size,sources,versions,unchanged,gpu=self.gpu_raw,stream=stream,priority=priority)
             if item is not None:
                 if not item['uploaded']:
                     # Chain all host-buffer readers, even if a VBAR fill used
@@ -94,7 +100,7 @@ class Slot:
                     # Under severe pressure avoid faulting an additional mapped
                     # CPU working set just to fill an already registered buffer.
                     # Keep the ordinary OS-cached path for warm/ample-RAM scans.
-                    if psutil.virtual_memory().available < 1024*MIB and copy_file(sources[name],cpu,host=self.host,host_offset=offset,stream=stream,destination2=gpu):
+                    if (reuse_only or psutil.virtual_memory().available < 1024*MIB) and copy_file(sources[name],cpu,host=self.host,host_offset=offset,stream=stream,destination2=gpu):
                         self.file_reads+=1
                     else:
                         cpu.copy_(sources[name])
@@ -102,6 +108,7 @@ class Slot:
             self.ready=torch.cuda.Event(enable_timing=False)
             self.ready.record(stream)
             if item is not None:item['event']=self.ready
+        self.fp8_merged=item.get('fp8_merged',()) if item is not None else ()
         self.ticket=(key,versions(sources))
 
     def consume_parts(self,geometry):
@@ -142,6 +149,7 @@ class TransferRing:
     def __init__(self,device,cache=None):
         self.cache=cache
         self.cache_priority=1
+        self.reuse_only=False
         self.device=torch.device(device)
         if self.device.index is None:self.device=torch.device('cuda',torch.cuda.current_device())
         self.stream=torch.cuda.Stream(device=self.device)
@@ -163,6 +171,34 @@ class TransferRing:
         self.peak_workspace=max(self.peak_workspace,self.reserved)
         return count
 
+    def remember_fp8(self,key,sources,name,geometry,result):
+        """Reuse matching prepared ranges without allocating a second host cache."""
+        module=self.cache.modules.get(key) if self.cache is not None else None
+        if module is None:
+            return
+        offset,n,dtype,shape=geometry
+        stream=torch.cuda.current_stream(self.device)
+        for subset in ('weights','weights-loaded'):
+            item=module._pins.get(subset)
+            if not item or not item.get('registered') or not unchanged(item.get('versions',()),sources):
+                continue
+            processed=item.get('fp8_merged',())
+            if name in processed:
+                continue
+            # A prefetch can still be reading the base bytes on another stream.
+            # Subsequent host readers and pool reclamation wait on this write.
+            try:
+                if item.get('event') is not None:
+                    stream.wait_event(item['event'])
+                dest=item['raw'].narrow(0,offset,n).view(dtype).view(shape)
+                dest.copy_(result,non_blocking=True)
+                item['event']=stream.record_event()
+                item['fp8_merged']=(*processed,name)
+            except BaseException:
+                item.pop('versions',None)
+                stream.synchronize()
+                raise
+
     def copy_resident(self,key,geometry,sources,views,stale,cold):
         # Adapt ComfyUI cast_to_gathered: use existing pin first, then native
         # file slice for a cold, file-backed VBAR fill. Do not populate the
@@ -172,7 +208,7 @@ class TransferRing:
         # A one-pass encoder refill can read the existing pageable preparation.
         # Do not unregister denoiser buffers merely to register this copy.
         item=self.cache.lookup(key,sources,unchanged,allow_unregistered=self.cache_priority==0) if self.cache is not None else None
-        if item is None and self.cache is not None and not cold:
+        if item is None and self.cache is not None and not cold and not self.reuse_only:
             size=max(offset+((n+511)&~511) for offset,n,_,_ in geometry.values())
             # A second host copy of resident data is optional. Do not evict a
             # prepared weight or its registration just to create this duplicate.
@@ -190,10 +226,10 @@ class TransferRing:
             except BaseException:
                 stream.synchronize()
                 raise
-            return
+            return item.get('fp8_merged',())
         for name in stale:
             src=sources[name]
-            if name in cold and copy_file(src,views[name],stream=stream):
+            if (self.reuse_only or name in cold) and copy_file(src,views[name],stream=stream):
                 self.resident_file_reads+=1
             else:
                 views[name].copy_(src,non_blocking=src.is_pinned())
@@ -221,7 +257,7 @@ class TransferRing:
         s=min(available or slots,key=lambda s: (s.capacity<size, s.capacity))
         s.wait()
         if not s.ensure(size):return None
-        try:s.stage(self.stream,key,geometry,size,sources,self.cache,self.cache_priority)
+        try:s.stage(self.stream,key,geometry,size,sources,self.cache,self.cache_priority,self.reuse_only)
         except BaseException:
             self.stream.synchronize()
             raise

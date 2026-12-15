@@ -1,3 +1,14 @@
+# Forge Dynamic VRAM v0.0.30 EXCLUSIVE
+
+- Support LoRA on ordinary torch.float8_e4m3fn and torch.float8_e5m2 weights. Offline patches reuse processed VBAR pages and eligible existing Dynamic Pins buffers. Online wrappers operate on private compute tensors.
+- Invalidate processed data on source changes and retire previous adapter state on a patch UUID change. Preserve the packed Comfy-Kitchen path.
+- Finish deferred VBAR leases through their CUDA events before sampler memory analysis. This resolves pin_count warnings from the previous forward without filtering AIMDO diagnostics.
+- Release failed host registration views before retrying and resolve Ruff F821.
+
+## Validation
+
+Forge Neo 2.34 on RTX 4070, 720x1280. Kreamania V7c FP8 repeated exactly across adapter removal and reconnection, model changes and manager handoff. Artius MOSS INT8 used the existing ring in a memory-constrained test process after the external RAM guard stopped default runs. E5M2, W4A8, W6A8, MXFP8 and NVFP4 received targeted component checks. Full checkpoint coverage varies by format.
+
 # Forge Dynamic VRAM v0.0.29
 
 First regular release following the v0.0.28 experimental pre-release.

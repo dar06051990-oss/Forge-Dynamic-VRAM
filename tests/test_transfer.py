@@ -76,6 +76,47 @@ class TestTransfer(unittest.TestCase):
         self.assertEqual(self.compute.waits,[old]);self.assertIsNot(item['event'],old)
         self.assertEqual(self.ring.resident_cache_hits,1)
         self.assertTrue(all(torch.equal(t,views[n]) for n,t in self.sources.items()))
+    def test_encoder_reuses_ring_without_growing_host_cache(self):
+        self.ring.reuse_only=True
+        self.ring.cache=SimpleNamespace(lookup=lambda *a,**kw:None)
+        slot=self.stage()
+        w,b=slot.consume(self.geometry,(None,None))
+        self.assertTrue(torch.equal(w,self.sources['weight']))
+        slot.finish()
+        views={n:torch.empty_like(t) for n,t in self.sources.items()}
+        self.ring.copy_resident(1,self.geometry,self.sources,views,list(views),set())
+        self.assertTrue(torch.equal(views['weight'],self.sources['weight']))
+        self.ring.close()
+
+    def test_offline_fp8_slot_writeback_and_promotion(self):
+        self.compute.record_event=Event
+        dtype=torch.float8_e4m3fn
+        self.geometry={'weight':(0,4,dtype,(2,2))}
+        self.sources={'weight':torch.ones(2,2).to(dtype)}
+        raw=torch.zeros(self.size,dtype=torch.uint8)
+        raw[:4].view(dtype).copy_(self.sources['weight'].flatten())
+        item=dict(raw=raw,event=None,registered=True,uploaded=False)
+        self.ring.cache=SimpleNamespace(get=lambda *a,**kw:item,lookup=lambda *a,**kw:item)
+        slot=self.stage()
+        slot.consume_parts(self.geometry)
+        patched=torch.full((2,2),1.5).to(dtype)
+        item['versions']=self.ns['versions'](self.sources)
+        self.ring.cache.modules={1:SimpleNamespace(_pins={'weights':item})}
+        self.ring.remember_fp8(1,self.sources,'weight',self.geometry['weight'],patched)
+        written=item['event']
+        slot.finish()
+        slot=self.stage()
+        self.assertIn(written,self.ring.stream.waits)
+        self.assertEqual(slot.fp8_merged,('weight',))
+        self.assertTrue(torch.equal(slot.consume_parts(self.geometry)['weight'].float(),patched.float()))
+        slot.finish()
+        views={'weight':torch.empty_like(patched)}
+        tags=self.ring.copy_resident(1,self.geometry,self.sources,views,['weight'],set())
+        self.assertEqual(tags,('weight',))
+        self.assertTrue(torch.equal(views['weight'].float(),patched.float()))
+        self.assertTrue(torch.all(self.sources['weight'].float()==1))
+        self.ring.close()
+
     def test_slot_waits_for_previous_vbar_host_read(self):
         raw=torch.zeros(self.size,dtype=torch.uint8)
         old=Event();item={'raw':raw,'event':old,'uploaded':False}

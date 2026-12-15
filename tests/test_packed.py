@@ -123,4 +123,42 @@ class Packed(unittest.TestCase):
         with patch.dict(sys.modules,{'backend.patcher.lora':lora,'backend.float':fl}):
             out=ns['apply_lora'](w,('x',(2,)),torch.bfloat16,torch.float16)
         self.assertTrue(torch.equal(w,torch.ones_like(w)));self.assertTrue(torch.equal(out,torch.full_like(out,3)));self.assertEqual(out.dtype,torch.float16)
+class KitchenRoundTrip(unittest.TestCase):
+    def test_packed_views_and_combined_convrot(self):
+        import comfy_kitchen as ck
+        from comfy_kitchen.tensor import QuantizedTensor, AsymW4A8Int8Layout
+        from weights import aligned
+        ns = dict(torch=torch, ck=ck, aligned=aligned)
+        tree = ast.parse((ROOT / "combined.py").read_text())
+        fn = next(n for n in tree.body if getattr(n, "name", "") == "cat_gathered")
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), "combined.py", "exec"), ns)
+        x = torch.randn(128, 256, generator=torch.Generator().manual_seed(7)).bfloat16()
+        convrot = "AsymW4A8Int8Layout"
+        packed = []
+        for kind, bits in ((convrot, 4), (convrot, 6), ("TensorCoreMXFP8Layout", None),
+                           ("TensorCoreNVFP4Layout", None), ("TensorCoreFP8Layout", None),
+                           ("TensorWiseINT8Layout", None)):
+            with self.subTest(layout=kind, bits=bits):
+                q = QuantizedTensor.from_float(x, kind, **({"bits": bits} if bits else {}))
+                source = components(q)
+                geometry, size = layout(source.items())
+                gathered = torch.empty(2 * size, dtype=torch.uint8)
+                weights = []
+                for start in (0, size):
+                    parts = {}
+                    for name, (offset, length, dtype, shape) in geometry.items():
+                        view = gathered.narrow(0, start + offset, length).view(dtype).view(shape)
+                        parts[name] = view.copy_(source[name])
+                    weights.append(rebuild(q, parts, QuantizedTensor))
+                expected = q.dequantize()
+                self.assertTrue(torch.equal(weights[0].dequantize(), expected))
+                if bits:
+                    packed.append(q)
+                    combined = ns["cat_gathered"](weights, gathered)
+                    self.assertEqual(AsymW4A8Int8Layout.bits(combined), bits)
+                    self.assertTrue(torch.equal(combined.dequantize(), torch.cat([expected, expected])))
+        # Shared CK layout, incompatible physical row widths.
+        self.assertIsNone(ns["cat_gathered"](packed, gathered))
+
+
 if __name__=='__main__':unittest.main()

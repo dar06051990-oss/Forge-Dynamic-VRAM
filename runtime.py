@@ -430,8 +430,7 @@ def plan(patcher):
             # compute dtype. Even small FP8 norm weights need manual casting.
             layers.append((layer, tuple(params.keys())))
             staged += sum(aligned(p.numel()*p.element_size()) for p in params.values())
-            if not raw_fp8:
-                supported_patches.update(names)
+            supported_patches.update(names)
         elif raw_fp8:
             return None,f'{prefix}: FP8 weight group is not pageable'
         else:
@@ -610,6 +609,10 @@ class State:
                        "path":prefix, "online":online, "offline":offline,
                        "original":layer.weight if quant else None, "original_bias":getattr(layer,"bias",None) if quant else None,
                        "bnb":bnb, "bnb_state":layer.weight.quant_state if bnb else None}
+            # Scope processed FP8 pages to this patcher UUID. release() drains
+            # the streams and retires both the VBAR and host pool on a change.
+            if not quant and patches:
+                entries['fp8_offline']=tuple(n for n in patches if geometry[n][2] in FP8_DTYPES)
             self.layers[layer] = (layer.parameters_manual_cast, entries)
             if layer in dense_sizes:
                 entries['dense_size']=dense_sizes[layer]
@@ -840,7 +843,7 @@ def fetch_components(state,layer,pinned,transfer=None):
     entry['signature']=None
     if entry.pop('dense_version',None) is not None:
         stale=list(sources)
-    if entry.pop('merged_float',None):
+    if entry.pop('merged_float',None) or entry.get('fp8_offline'):
         stale=list(sources)
     offline=entry.get('offline')
     if offline is not None:
@@ -850,9 +853,13 @@ def fetch_components(state,layer,pinned,transfer=None):
         prefetched=slot.consume_parts(entry['geometry']) if slot is not None else {}
         if slot is not None:transfer.promoted+=1
         if stale and slot is None and transfer is not None and hasattr(transfer,'copy_resident'):
-            transfer.copy_resident(key,entry['geometry'],sources,views,stale,
-                                   {n for n in stale if n not in entry['versions']})
+            processed=transfer.copy_resident(key,entry['geometry'],sources,views,stale,
+                                             {n for n in stale if n not in entry['versions']})
+            if processed:
+                entry['merged_float']=set(processed)
         else:
+            if slot is not None and getattr(slot,'fp8_merged',()):
+                entry['merged_float']=set(slot.fp8_merged)
             for n in stale:
                 p=sources[n]
                 if n in prefetched:views[n].copy_(prefetched[n],non_blocking=True)
@@ -893,6 +900,19 @@ def fetch_group(state,layer,dtype,pinned,transfer=None):
         if entry.get('float_version')!=(version,logical_dtype) and 'weight' in entry.get('merged_float',()):
             entry['signature']=None
     views=fetch_components(state,layer,pinned,transfer)
+    if entry.get('fp8_offline') and views is not entry['views']:
+        # A nonresident layer uses the same storage rounding as a VBAR hit.
+        # Only the slot and its managed host copy may receive processed bytes.
+        slot=pinned[0] if pinned else None
+        processed=getattr(slot,'fp8_merged',())
+        for name in entry['fp8_offline']:
+            if name in processed:
+                continue
+            patch=entry['patches'][name].prepare(PIN_CACHE,DEVICE)
+            result=apply_lora(views[name],patch,views[name].dtype,None)
+            views[name]=result
+            if transfer is not None:
+                transfer.remember_fp8(id(layer),group_sources(entry,layer),name,entry['geometry'][name],result)
     if entry.get('patches') and views is entry['views']:
         logical=getattr(layer,'_forge_aimdo_logical_dtype',{})
         merged=entry.setdefault('merged_float',set())
@@ -910,6 +930,8 @@ def fetch_group(state,layer,dtype,pinned,transfer=None):
                 result=compact_linear_lora(base,prepared,None) if compact_weight else None
                 if result is None:result=apply_lora(base,prepared,dt,None)
                 value.view(dt).copy_(result)
+                if transfer is not None and name in entry.get('fp8_offline',()):
+                    transfer.remember_fp8(id(layer),group_sources(entry,layer),name,entry['geometry'][name],result)
                 merged.add(name)
                 if compact_weight:
                     entry['float_version']=(version,dt)
@@ -976,6 +998,16 @@ def compact_linear_lora(packed,prepared,requested):
     stored=base.dtype
     result=base.to(dtype=compute,copy=not quant and base.dtype==compute).add_(delta).to(stored)
     return result if requested is None else result.to(requested)
+
+
+def online_fp8(value,wrappers,compute_dtype):
+    """Run Forge's live schedule on private compute bytes, leaving FP8 immutable."""
+    if compute_dtype not in DTYPES:
+        raise RuntimeError(f'AIMDO online FP8 LoRA needs a floating compute dtype, got {compute_dtype}')
+    result=value.to(dtype=compute_dtype,copy=True)
+    for wrapper in wrappers:
+        result=wrapper(result)
+    return result
 
 
 def apply_lora(value,patch,stored_dtype,requested):
@@ -1089,12 +1121,12 @@ def install_file_backing():
 
 
 def install_sampler():
-    from _forge_aimdo_sampling import SamplingMemory, pending_bound
+    from _forge_aimdo_sampling import SamplingMemory
     from comfy_aimdo.model_vbar import vbars_analyze
     from importlib import import_module
     sampler=import_module('backend.sampling.sampling_function')
     if sampler.memory_management is mm:
-        sampler.memory_management=SamplingMemory(mm,vbars_analyze,lambda:pending_bound(PENDING))
+        sampler.memory_management=SamplingMemory(mm,vbars_analyze,PENDING)
 
 
 def prioritize_prompt_denoiser(manager,states):
@@ -1102,8 +1134,21 @@ def prioritize_prompt_denoiser(manager,states):
         return
     denoiser=manager.denoisers[-1]()
     state=states.get(denoiser.model) if denoiser is not None else None
-    if state is not None and state.uuid==denoiser.patches_uuid and state.vbar is not None and state.vbar.loaded_size():
+    if state is None:
+        return
+    if state.uuid!=denoiser.patches_uuid:
+        # LoRA activation precedes conditioning. Retire obsolete adapter pages
+        # before the encoder competes with a cache that prepare() must discard.
+        # Nested execution may still need the outer denoiser's allocations.
+        has_adapter=(getattr(state,'patch_count',0) or getattr(denoiser,'patches',None)
+                     or getattr(denoiser,'weight_wrapper_patches',None))
+        if has_adapter and len(manager.frames)==1:
+            release(denoiser.model)
+            return True
+        return False
+    if state.vbar is not None and state.vbar.loaded_size():
         state.vbar.prioritize()
+    return bool(getattr(state,'patch_count',0))
 
 
 def install(device, clip_class=None):
@@ -1208,11 +1253,12 @@ def install(device, clip_class=None):
                         b=apply_lora(b,prepared,b.dtype,dtypes[1])
             else:
                 patches=entry.get('patches',{})
-                raw_dtypes=tuple(None if name in patches else dt for name,dt in zip(('weight','bias'),raw_dtypes))
+                raw_dtypes=tuple(None if name in patches or name in entry['online'] else dt
+                                 for name,dt in zip(('weight','bias'),raw_dtypes))
                 w,b = fetch_group(state,layer,raw_dtypes,pinned,ring)
-                w=compute_dtype(w,logical.get('weight'),None if 'weight' in patches else dtypes[0])
-                b=compute_dtype(b,logical.get('bias'),None if 'bias' in patches else dtypes[1])
-                merged=entry.get('merged_float',()) if pinned and isinstance(pinned[0],tuple) else ()
+                w=compute_dtype(w,logical.get('weight'),None if 'weight' in patches or 'weight' in entry['online'] else dtypes[0])
+                b=compute_dtype(b,logical.get('bias'),None if 'bias' in patches or 'bias' in entry['online'] else dtypes[1])
+                merged=entry.get('merged_float',()) if pinned and isinstance(pinned[0],tuple) else entry.get('fp8_offline',())
                 if 'weight' in merged:
                     if dtypes[0] is not None:w=w.to(dtypes[0])
                 elif 'weight' in patches:
@@ -1228,11 +1274,14 @@ def install(device, clip_class=None):
             for name,wrappers in entry['online'].items():
                 value=w if name=='weight' else b
                 requested=dtypes[0 if name=='weight' else 1]
-                value=value.dequantize() if isinstance(value,QuantizedTensor) else value.clone()
-                if requested is not None:
-                    value=value.to(requested)
-                for wrapper in wrappers:
-                    value=wrapper(value)
+                if not entry['quant'] and entry['geometry'][name][2] in FP8_DTYPES:
+                    value=online_fp8(value,wrappers,target_dtype)
+                else:
+                    value=value.dequantize() if isinstance(value,QuantizedTensor) else value.clone()
+                    if requested is not None:
+                        value=value.to(requested)
+                    for wrapper in wrappers:
+                        value=wrapper(value)
                 if name=='weight':w=value
                 else:b=value
         except BaseException:
@@ -1392,11 +1441,11 @@ def install(device, clip_class=None):
             prepare(m,spec)
             ACTIVE_ROOTS.add(m.model)
             register(m)
+        reuse_only=False
         if roles=={'encoder'} and PIN_CACHE is not None:
-            # Forge re-enters conditioning between sampler runs. The encoder
-            # visits each weight once, while the same denoiser will use its
-            # prepared pages on every step. Only change AIMDO eviction order.
-            prioritize_prompt_denoiser(PIN_CACHE,STATES)
+            # During adapter transitions, avoid duplicating a one-pass
+            # encoder in the host pool needed by streamed, merged weights.
+            reuse_only=prioritize_prompt_denoiser(PIN_CACHE,STATES)
         if PIN_CACHE is not None:
             PIN_CACHE.activate(requested,DEVICE)
             # Preallocate only for models likely to stream. A small model or
@@ -1405,10 +1454,13 @@ def install(device, clip_class=None):
                    if id(root) in requested and STATES[root].staged > mm.total_vram*MIB*.75
                    for _,entry in STATES[root].layers.values()
                    if entry['source_size']<=256*MIB]
-            if sizes:
-                if TRANSFER is None:TRANSFER=TransferRing(DEVICE,PIN_CACHE)
-                if not TRANSFER.reserved:
-                    count=TRANSFER.reserve(max(sizes))
+            if sizes or reuse_only:
+                # The encoder may stream even below the preallocation threshold.
+                if TRANSFER is None:
+                    TRANSFER=TransferRing(DEVICE,PIN_CACHE)
+                TRANSFER.reuse_only=bool(reuse_only)
+                if sizes and not TRANSFER.reserved:
+                    TRANSFER.reserve(max(sizes))
         for record in mm.current_loaded_models:
             record.currently_used = record.model is not None and record.model.model in ACTIVE_ROOTS
 
