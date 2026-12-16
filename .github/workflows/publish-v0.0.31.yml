@@ -1,0 +1,53 @@
+name: Publish v0.0.31
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-v0.0.31.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: fdv-release-0-0-31
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7aba90df54292222a6f0b8016df319e5516c404b
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Validate release
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "7aba90df54292222a6f0b8016df319e5516c404b"
+          test "$(git rev-parse HEAD^{tree})" = "4cdd6c0374f4c60dc1e4fe1e2e4d9b3e2d7b9018"
+          python -m compileall -q .
+          python -m unittest discover -s tests -p test_install.py -v
+          python -m unittest discover -s tests -p test_hot_switch.py -v
+          python -m unittest discover -s tests -p test_unload_models.py -v
+          node --check javascript/forge_unload_top.js
+          grep -q 'v0.0.31 EXCLUSIVE:' bootstrap.py
+      - name: Build and verify ZIP
+        run: |
+          set -euo pipefail
+          git archive --format=zip --prefix=Forge-Dynamic-VRAM/ -o "$RUNNER_TEMP/Forge-Dynamic-VRAM-v0.0.31.zip" HEAD
+          cd "$RUNNER_TEMP"
+          python -m zipfile -t Forge-Dynamic-VRAM-v0.0.31.zip
+          python -c "import zipfile; z=zipfile.ZipFile('Forge-Dynamic-VRAM-v0.0.31.zip'); assert all('Forge-Dynamic-VRAM/'+p in z.namelist() for p in ['scripts/forge_unload_models.py','javascript/forge_unload_top.js','tests/test_unload_models.py'])"
+          sha256sum Forge-Dynamic-VRAM-v0.0.31.zip > SHA256SUMS.txt
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if gh release view v0.0.31 >/dev/null 2>&1; then
+            echo "Release already exists"
+            exit 0
+          fi
+          awk '/^# Forge Dynamic VRAM v0.0.30/{exit} {print}' RELEASE_NOTES.md > "$RUNNER_TEMP/release-notes.md"
+          gh release create v0.0.31 "$RUNNER_TEMP/Forge-Dynamic-VRAM-v0.0.31.zip" "$RUNNER_TEMP/SHA256SUMS.txt" --target "7aba90df54292222a6f0b8016df319e5516c404b" --title "Forge Dynamic VRAM v0.0.31 EXCLUSIVE" --notes-file "$RUNNER_TEMP/release-notes.md" --latest
