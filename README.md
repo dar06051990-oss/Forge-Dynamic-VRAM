@@ -1,6 +1,6 @@
 # Forge Dynamic VRAM
 
-v0.0.30 EXCLUSIVE — for Forge Neo.
+v0.0.31 EXCLUSIVE — for Forge Neo.
 
 LoRA works with ordinary PyTorch FP8 weights (E4M3FN and E5M2). With on-the-fly patching disabled, AIMDO reuses processed weights in VBAR and existing host buffers while the adapter and source weights remain valid. With on-the-fly patching enabled, LoRA runs on a private copy in the computation dtype.
 

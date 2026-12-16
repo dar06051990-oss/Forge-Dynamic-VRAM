@@ -1,3 +1,17 @@
+# Forge Dynamic VRAM v0.0.31 EXCLUSIVE
+
+## Changes
+
+- Added a compact ⏏️ button between UI Preset and Checkpoint, with a fallback next to Generate on alternate layouts.
+- Manually unload Forge-managed models from VRAM and RAM in both AIMDO and native Forge modes.
+- Use the normal generation queue and Forge's unload API; clear conditioning caches and report the result or retained references in the console only.
+- Preserve the selected checkpoint, prompts and generation settings. The next Generate reloads the model.
+- No changes to the AIMDO memory-management core or dependencies.
+
+## Validation and limitations
+
+The button was checked by the user in Forge Neo. Eight targeted automated tests cover unloading, conditioning caches, retained references, worker errors and the console-only UI. Independent models held by other extensions may remain in memory. Previous v0.0.30 compatibility and testing limitations still apply.
+
 # Forge Dynamic VRAM v0.0.30 EXCLUSIVE
 
 - Support LoRA on ordinary torch.float8_e4m3fn and torch.float8_e5m2 weights. Offline patches reuse processed VBAR pages and eligible existing Dynamic Pins buffers. Online wrappers operate on private compute tensors.
